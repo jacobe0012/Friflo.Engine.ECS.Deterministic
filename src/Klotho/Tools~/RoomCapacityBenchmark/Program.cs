@@ -89,7 +89,9 @@ internal static class Program
 
         public void OnPollInput(int playerId, int tick, IFrifloCommandSink sink)
         {
-            sink.Send(new MoveCommand { impulse = (tick * 17 + playerId * 31) & 7 });
+            var command = CommandPool.Get<MoveCommand>();
+            command.impulse = (tick * 17 + playerId * 31) & 7;
+            sink.Send(command);
         }
 
         public void ApplyCommands(EntityStore store, List<ICommand> commands, int tick)

@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using xpTURN.Klotho.Deterministic;
 using xpTURN.Klotho.Serialization;
 
 namespace xpTURN.Klotho.ECS
@@ -27,6 +28,12 @@ namespace xpTURN.Klotho.ECS
     public delegate void ClearDelegate(
         byte[] heap, in StorageLayout layout);
 
+    // Fires ISignalOnComponentRemoved<T> for one entity without the caller knowing T. The destroy path
+    // walks typeIds, so it has no generic parameter to dispatch on; this closes over T at Register<T>
+    // time, the same shape as ClearDelegate. It is not a thin wrapper — reading the value has to happen
+    // before the removal, so the delegate does the presence check and the copy itself.
+    internal delegate void RemovedSignalDelegate(Frame frame, EntityRef entity);
+
     public static class ComponentStorageRegistry
     {
         // === Upper-bound constant ===
@@ -41,20 +48,25 @@ namespace xpTURN.Klotho.ECS
             _fixedArrayReaders = new Dictionary<(Type, string), Func<object, int[]>>();
 
         // === Layout + freeze state ===
-        private static StorageLayout[] _layouts;
-        private static int _heapSize;
+        // Process default layout: set only by an explicit EnsureLayoutComputed (single-simulation tools,
+        // tests). A simulation computes and owns its own FrameLayout (ComputeLayout) and neither sets nor
+        // reads this one, so concurrent simulations with different layout inputs never touch it.
+        private static FrameLayout _defaultLayout;
         private static int _computedMaxEntities = -1;
         private static bool _frozen = false;
-        // Config-supplied per-type slot-cap overrides (typeId→maxCount). Process-global layout input:
-        // must be uniform across all concurrent sessions/rooms in the process (same as maxEntities).
+        // Set by the first layout computation of any kind (default or per-simulation): a type registered
+        // after that would be missing from layouts already handed out. A plain flag — Register<T> runs
+        // inside module constructors under ModuleInitializerHelper's lock and must not take another lock.
+        private static bool _typesFrozen = false;
+        // Config-supplied per-type slot-cap overrides (typeId→maxCount) of the default layout.
         // null/empty = fall back to each type's attribute-declared cap.
         private static IReadOnlyDictionary<int, int> _maxCountOverrides;
 
         // === Reservation pruning ===
-        // Raw config denylist (typeIds to skip reserving); process-global layout input like
-        // _maxCountOverrides. null/empty = no pruning (all registered types reserved = current behavior).
+        // Raw config denylist (typeIds to skip reserving) of the default layout. null/empty = no pruning
+        // (all registered types reserved = current behavior).
         private static IReadOnlyCollection<int> _prunedComponentTypeIds;
-        // Effective prune-set = (denylist − core base-set), computed at freeze. null = no pruning.
+        // Effective prune-set = (denylist − core base-set) of the default layout. null = no pruning.
         // The layout loop skips typeIds in this set; subtracting core guarantees [KlothoCoreComponent]
         // types are never pruned even if a game denylist lists them.
         private static HashSet<int> _prunedSet;
@@ -64,10 +76,14 @@ namespace xpTURN.Klotho.ECS
 
         private static readonly Dictionary<Type, int> _componentSizes = new Dictionary<Type, int>();
 
-        // Used to accelerate Frame's per-tick hash/serialize/deserialize loops. Built once at freeze time.
-        // Uses a sorted array so only registered typeIds are iterated, even if MaxTypeId is large.
-        private static int[] _registeredTypeIdsSorted = Array.Empty<int>();
-        internal static ReadOnlySpan<int> RegisteredTypeIdsSorted => _registeredTypeIdsSorted;
+        // The default layout's sorted typeIds and cleanup targets (empty without a default layout).
+        // A simulation reads its own: Frame.Layout / EcsSimulation.Layout.
+        internal static ReadOnlySpan<int> RegisteredTypeIdsSorted
+            => _defaultLayout != null ? _defaultLayout.RegisteredTypeIdsSorted : ReadOnlySpan<int>.Empty;
+        internal static ReadOnlySpan<int> CleanupClearTypeIds
+            => _defaultLayout != null ? _defaultLayout.CleanupClearTypeIds : ReadOnlySpan<int>.Empty;
+        internal static ReadOnlySpan<int> CleanupDestroyTypeIds
+            => _defaultLayout != null ? _defaultLayout.CleanupDestroyTypeIds : ReadOnlySpan<int>.Empty;
 
         // === Dispatch tables (statically initialized at MAX_COMPONENT_TYPES size) ===
         private static readonly HashDelegate[]             _hashDispatch             = new HashDelegate[MAX_COMPONENT_TYPES];
@@ -75,9 +91,14 @@ namespace xpTURN.Klotho.ECS
         private static readonly SerializeAndHashDelegate[] _serializeAndHashDispatch = new SerializeAndHashDelegate[MAX_COMPONENT_TYPES];
         private static readonly DeserializeDelegate[]      _deserializeDispatch      = new DeserializeDelegate[MAX_COMPONENT_TYPES];
         private static readonly ClearDelegate[]            _clearDispatch            = new ClearDelegate[MAX_COMPONENT_TYPES];
+        private static readonly RemovedSignalDelegate[]   _removedSignalDispatch    = new RemovedSignalDelegate[MAX_COMPONENT_TYPES];
         public  static readonly int[]                      PerComponentSize          = new int[MAX_COMPONENT_TYPES];
         private static readonly bool[]                     _isSingleton              = new bool[MAX_COMPONENT_TYPES];
         private static readonly int[]                      _maxCount                 = new int[MAX_COMPONENT_TYPES];
+        // [KlothoCleanup] mode per typeId. Registration-derived like the dispatch tables, so it is
+        // RETAINED across ResetForRecompute — Register runs once per process from a [ModuleInitializer],
+        // and clearing it would lose the modes with no path to repopulate them.
+        private static readonly CleanupMode[]              _cleanupMode              = new CleanupMode[MAX_COMPONENT_TYPES];
 
         // === Editor-debug reflector dispatch ===
         private static readonly IStorageReflector[] _reflectors = new IStorageReflector[MAX_COMPONENT_TYPES];
@@ -89,7 +110,6 @@ namespace xpTURN.Klotho.ECS
         public static class TypeIdCache<T> where T : unmanaged, IComponent
         {
             public static int Id;
-            public static StorageLayout Layout;
             public static bool IsSingleton;
             public static int CachedGeneration = -1;   // -1 : not yet populated
         }
@@ -108,9 +128,9 @@ namespace xpTURN.Klotho.ECS
         public static bool TryGetFixedArrayReader(Type componentType, string fieldName, out Func<object, int[]> reader)
             => _fixedArrayReaders.TryGetValue((componentType, fieldName), out reader);
 
-        public static bool Register<T>(int typeId, bool isSingleton = false, int maxCount = 0, bool core = false) where T : unmanaged, IComponent
+        public static bool Register<T>(int typeId, bool isSingleton = false, int maxCount = 0, bool core = false, CleanupMode cleanup = CleanupMode.None) where T : unmanaged, IComponent
         {
-            if (_frozen)
+            if (_typesFrozen)
                 throw new InvalidOperationException(
                     $"ComponentStorageRegistry frozen. Cannot register {typeof(T).Name} " +
                     $"(typeId={typeId}) post-freeze.");
@@ -132,6 +152,7 @@ namespace xpTURN.Klotho.ECS
             _componentSizes[typeof(T)] = KUnsafe.SizeOf<T>();
             _isSingleton[typeId] = isSingleton;
             _maxCount[typeId] = maxCount;
+            _cleanupMode[typeId] = cleanup;
             if (core) _coreTypeIds.Add(typeId);   // self-declaring core base-set (never pruned)
             if (typeId > MaxTypeId) MaxTypeId = typeId;
 
@@ -142,6 +163,11 @@ namespace xpTURN.Klotho.ECS
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static bool IsSingleton(int typeId)
             => (uint)typeId < MAX_COMPONENT_TYPES && _isSingleton[typeId];
+
+        /// <summary>The [KlothoCleanup] mode declared for this typeId (None when unmarked).</summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static CleanupMode GetCleanupMode(int typeId)
+            => (uint)typeId < MAX_COMPONENT_TYPES ? _cleanupMode[typeId] : CleanupMode.None;
 
         // Registers the dispatch entry, reflector, and PerComponentSize for the given typeId in one go.
         private static void RegisterDispatch<T>(int typeId) where T : unmanaged, IComponent
@@ -229,6 +255,15 @@ namespace xpTURN.Klotho.ECS
                 var sparse = MemoryMarshal.Cast<byte, int>(heap.AsSpan(l.SparseOffset, l.Capacity * 4));
                 sparse.Fill(-1);
             };
+
+            _removedSignalDispatch[typeId] = (Frame frame, EntityRef entity) =>
+            {
+                var storage = frame.GetStorage<T>();
+                if (!storage.Has(entity.Index)) return;
+                T removed = storage.GetReadOnly(entity.Index);
+                var self = frame;   // Frame is a class: `ref this` does not exist
+                frame.SignalSink.OnComponentRemoved(ref self, entity, removed);
+            };
         }
 
         // === Dispatch accessor (used internally by Frame and others) ===
@@ -237,6 +272,7 @@ namespace xpTURN.Klotho.ECS
         internal static SerializeAndHashDelegate GetSerializeAndHashDispatch(int typeId) => _serializeAndHashDispatch[typeId];
         internal static DeserializeDelegate      GetDeserializeDispatch(int typeId)      => _deserializeDispatch[typeId];
         internal static ClearDelegate            GetClearDispatch(int typeId)            => _clearDispatch[typeId];
+        internal static RemovedSignalDelegate   GetRemovedSignalDispatch(int typeId)   => _removedSignalDispatch[typeId];
 
         public static bool TryGetReflector(Type componentType, out IStorageReflector reflector)
         {
@@ -258,8 +294,25 @@ namespace xpTURN.Klotho.ECS
             return _typeToId[type];
         }
 
-        // Generic static-cache path. Populates Id/Layout on the first call; subsequent calls are O(1).
-        // When ResetForTesting bumps _generation, the CachedGeneration mismatch forces re-population.
+        // Non-throwing variant. The component-signal mask build needs it: a system may declare
+        // ISignalOnComponentAdded<T> for a T that carries no [KlothoComponent] (test doubles do), and
+        // that must skip silently rather than fail registration.
+        internal static bool TryGetTypeId(Type type, out int id)
+        {
+            if (_typeToId.TryGetValue(type, out id))
+                return true;
+
+            EnsureAllAssembliesScanned();
+            return _typeToId.TryGetValue(type, out id);
+        }
+
+        // Bumped whenever the registered type set / layout is recomputed. Caches keyed on typeId are
+        // valid only within one generation (see TypeIdCache<T>.CachedGeneration).
+        internal static int Generation => _generation;
+
+        // Generic static-cache path. Populates Id/IsSingleton on the first call; subsequent calls are O(1).
+        // Storage offsets are per simulation (FrameLayout, indexed by this Id), so nothing layout-dependent
+        // is cached here. When ResetForTesting bumps _generation, the CachedGeneration mismatch forces re-population.
         public static int GetTypeId<T>() where T : unmanaged, IComponent
         {
             if (TypeIdCache<T>.CachedGeneration != _generation)
@@ -273,8 +326,6 @@ namespace xpTURN.Klotho.ECS
                             $"Ensure [KlothoComponent] attribute + typeId assignment via KlothoGenerator.");
                 }
                 TypeIdCache<T>.Id     = id;
-                if (_layouts != null && id < _layouts.Length)
-                    TypeIdCache<T>.Layout = _layouts[id];
                 TypeIdCache<T>.IsSingleton = _isSingleton[id];
                 TypeIdCache<T>.CachedGeneration = _generation;
             }
@@ -292,42 +343,103 @@ namespace xpTURN.Klotho.ECS
 
         // === Layout computation + freeze transition ===
 
-        // No-override entry point (Frame ctor, GetHeapSize): re-affirms the currently-set overrides AND
-        // prune-set so a post-freeze Frame construction stays idempotent (never clobbers them to null).
+        /// <summary>
+        /// Whether these layout inputs disagree with the default layout that is already frozen — the
+        /// comparison <see cref="EnsureLayoutComputed"/> makes on entry, without the side effects.
+        /// Simulations do not go through this: each computes its own layout (<see cref="ComputeLayout"/>),
+        /// so rooms in one process may use different inputs.
+        ///
+        /// <para>Not frozen yet → no conflict: the first caller defines the default layout.</para>
+        /// </summary>
+        /// <param name="conflict">Human-readable reason, or null when there is none.</param>
+        internal static bool LayoutInputsConflict(
+            int maxEntities, IReadOnlyDictionary<int, int> maxCountOverrides,
+            IReadOnlyCollection<int> prunedComponentTypeIds, out string conflict)
+        {
+            conflict = null;
+            if (!_frozen)
+                return false;
+
+            // Compare the EFFECTIVE prune-set (denylist − core), not the raw list: BuildEffectivePrunedSet
+            // is non-injective (null / empty / core-only all collapse to null), so two rooms passing
+            // different-but-equivalent raw lists must not spuriously conflict. _coreTypeIds is already
+            // populated (first call scanned), so the incoming set is computable here.
+            if (_computedMaxEntities == maxEntities && OverridesEqual(_maxCountOverrides, maxCountOverrides)
+                && PrunedSetEqual(_prunedSet, BuildEffectivePrunedSet(prunedComponentTypeIds)))
+                return false;
+
+            conflict =
+                $"ComponentStorageRegistry frozen at maxEntities={_computedMaxEntities}, " +
+                $"attempted EnsureLayoutComputed({maxEntities}) with a different maxEntities, " +
+                $"maxCount-override map, or prune-set. The process default layout cannot be recomputed " +
+                $"within a session.";
+            return true;
+        }
+
+        /// <summary>
+        /// Computes an immutable layout from these inputs. It writes no layout state of the process, so
+        /// simulations created concurrently with different inputs each get their own.
+        /// <see cref="EcsSimulation"/> calls this once at construction. Like building a <see cref="Frame"/>,
+        /// it freezes component type registration for the process (<c>Register&lt;T&gt;</c> after it throws).
+        /// </summary>
+        public static FrameLayout ComputeLayout(int maxEntities,
+                                                IReadOnlyDictionary<int, int> maxCountOverrides = null,
+                                                IReadOnlyCollection<int> prunedComponentTypeIds = null)
+        {
+            // Scan first: _coreTypeIds and the per-type tables are complete only after the registrars ran,
+            // and after that they are read-only, which is what makes the computation below safe to run
+            // from any thread.
+            EnsureAllAssembliesScanned();
+            _typesFrozen = true;
+            return BuildLayout(maxEntities, maxCountOverrides, BuildEffectivePrunedSet(prunedComponentTypeIds));
+        }
+
+        // Layout behind the legacy maxEntities-only entry points (Frame(int, ...), FrameRingBuffer(int, int, ...),
+        // GetHeapSize): the default layout when its maxEntities matches, otherwise one computed from
+        // maxEntities alone. A pure function of maxEntities and the default — never of which simulations
+        // exist or of AllowLayoutRecompute — and it never changes the default.
+        internal static FrameLayout ResolveLegacyLayout(int maxEntities)
+        {
+            var defaultLayout = _defaultLayout;
+            if (defaultLayout != null && defaultLayout.MaxEntities == maxEntities)
+                return defaultLayout;
+            return ComputeLayout(maxEntities);
+        }
+
+        // No-override entry point: re-affirms the currently-set overrides AND prune-set so a post-freeze
+        // call stays idempotent (never clobbers them to null).
         public static void EnsureLayoutComputed(int maxEntities)
             => EnsureLayoutComputed(maxEntities, _maxCountOverrides, _prunedComponentTypeIds);
 
-        // Applies config-supplied per-type slot-cap overrides (typeId→maxCount) and the reservation-pruning
-        // denylist (typeIds to skip reserving; null/empty = prune nothing = current behavior). Both are
-        // process-global layout inputs (like maxEntities) — all concurrent sessions/rooms in a process must
-        // pass equal values. A different value while frozen recomputes (editor/test) or throws (release);
-        // for concurrent live rooms that would corrupt/abort, so source it once at server bootstrap,
-        // uniform. Call before any Frame is built.
+        // Fixes the process DEFAULT layout — the one the static readers below (GetLayout, LayoutFingerprint,
+        // RegisteredTypeIdsSorted, ...) and the legacy maxEntities-only Frame constructor use — from
+        // config-supplied per-type slot-cap overrides (typeId→maxCount) and the reservation-pruning denylist
+        // (typeIds to skip reserving; null/empty = prune nothing = current behavior). For single-simulation
+        // tools (memory report, replay verifier) and tests; simulations do not need it. A different value
+        // while frozen recomputes the default (editor/test) or throws (release); live simulations keep
+        // their own layouts either way.
         public static void EnsureLayoutComputed(int maxEntities, IReadOnlyDictionary<int, int> maxCountOverrides,
                                                 IReadOnlyCollection<int> prunedComponentTypeIds = null)
         {
             if (_frozen)
             {
-                // Compare the EFFECTIVE prune-set (denylist − core), not the raw list: BuildEffectivePrunedSet
-                // is non-injective (null / empty / core-only all collapse to null), so two rooms passing
-                // different-but-equivalent raw lists must not spuriously conflict. _coreTypeIds is already
-                // populated (first call scanned), so the incoming set is computable here.
-                if (_computedMaxEntities == maxEntities && OverridesEqual(_maxCountOverrides, maxCountOverrides)
-                    && PrunedSetEqual(_prunedSet, BuildEffectivePrunedSet(prunedComponentTypeIds)))
+                if (!LayoutInputsConflict(maxEntities, maxCountOverrides, prunedComponentTypeIds,
+                        out string conflict))
                     return;   // idempotent
-#if UNITY_EDITOR || UNITY_INCLUDE_TESTS || DEBUG
-                // Editor/test/debug builds: automatically relax cross-fixture freeze conflicts.
-                // Even when unit tests construct Frames with different maxEntities per fixture, layout is auto-recomputed.
-                // In release builds the #else branch throws (to protect determinism).
-                ResetForRecompute();
-#else
-                throw new InvalidOperationException(
-                    $"ComponentStorageRegistry frozen at maxEntities={_computedMaxEntities}, " +
-                    $"attempted EnsureLayoutComputed({maxEntities}) with a different maxEntities, " +
-                    $"maxCount-override map, or prune-set. Layout cannot be recomputed within a session " +
-                    $"(these must be process-uniform). " +
-                    $"Call ResetForTesting() (test code only) if session reset is required.");
-#endif
+                // Automatically relax cross-fixture freeze conflicts, so unit tests can construct
+                // Frames with different maxEntities per fixture without every one of them having
+                // to reset first. Gated at RUNTIME rather than by #if: the compile-time form made
+                // the suite behave differently in Debug and Release, which is how 170 Release
+                // failures went unnoticed behind "Release is just red". See AllowLayoutRecompute.
+                if (AllowLayoutRecompute)
+                {
+                    ResetForRecompute();
+                }
+                else
+                {
+                    throw new InvalidOperationException(
+                        conflict + " Call ResetForTesting() (test code only) if session reset is required.");
+                }
             }
 
             _maxCountOverrides = maxCountOverrides;
@@ -339,44 +451,10 @@ namespace xpTURN.Klotho.ECS
             // Effective prune-set = (game denylist − core base-set); null = no pruning (reserve all).
             _prunedSet = BuildEffectivePrunedSet(prunedComponentTypeIds);
 
-            _layouts = new StorageLayout[MaxTypeId + 1];
-            var registeredList = new List<int>();
-            int offset = 0;
-            for (int typeId = 1; typeId <= MaxTypeId; typeId++)
-            {
-                if (!_idToType.TryGetValue(typeId, out var type)) continue;
-                // Reservation pruning: skip typeIds inside the effective prune-set (denylist − core).
-                // A skipped typeId keeps _layouts[typeId]=default (TotalSize 0) and stays out of
-                // _registeredTypeIdsSorted → auto-elided from heap/serialize/hash/clear loops.
-                if (_prunedSet != null && _prunedSet.Contains(typeId)) continue;
-                int componentSize = _componentSizes[type];
-
-                // Sparse is entity-indexed (maxEntities); singletons hold at most one carrier,
-                // so dense/components shrink to a single slot. Non-singletons resolve a per-type
-                // maxCount cap (0 = unspecified = maxEntities); the singleton branch takes priority.
-                int slotCapacity = _isSingleton[typeId] ? 1 : ResolveSlotCapacity(typeId, maxEntities);
-
-                int countOffset      = offset;
-                int sparseOffset     = AlignTo(countOffset + 4, kAlignment);
-                int denseOffset      = AlignTo(sparseOffset + maxEntities * 4, kAlignment);
-                int componentsOffset = AlignTo(denseOffset + slotCapacity * 4, kAlignment);
-                int end              = componentsOffset + slotCapacity * componentSize;
-
-                _layouts[typeId] = new StorageLayout(typeId, maxEntities, slotCapacity, countOffset, sparseOffset,
-                                                     denseOffset, componentsOffset, componentSize,
-                                                     end - countOffset);
-                offset = AlignTo(end, kAlignment);   // Next storage boundary (Pack=4 mandate → 4-byte sufficient)
-                registeredList.Add(typeId);
-            }
-            _heapSize = offset;
-            _registeredTypeIdsSorted = registeredList.ToArray();   // Guaranteed ascending typeId order (loop order)
+            _typesFrozen = true;
+            _defaultLayout = BuildLayout(maxEntities, maxCountOverrides, _prunedSet);
             _computedMaxEntities = maxEntities;
             _frozen = true;
-            // Invalidate TypeIdCache<T> populated before the layout existed. A typeId resolved pre-compute
-            // (e.g. SimulationConfig.PruneComponent<T> at bootstrap, when _layouts was null) cached a
-            // default(0) layout; without this bump GetTypeId<T> would keep that stale layout after freeze and
-            // the GetStorage pruned-type guard would falsely reject it. Bumping here forces a lazy refresh on next GetTypeId.
-            _generation++;
 
             // Diagnostic logging at freeze time — first-line defense against missing ModuleInitializers.
             // The Runtime asmdef has noEngineReferences=true → UnityEngine.Debug is unavailable.
@@ -384,24 +462,168 @@ namespace xpTURN.Klotho.ECS
 #if UNITY_EDITOR || DEBUG
             Trace.WriteLine(
                 $"[ComponentStorageRegistry] Frozen at maxEntities={maxEntities}, " +
-                $"registered types={_typeToId.Count}, heapSize={_heapSize}");
+                $"registered types={_typeToId.Count}, heapSize={_defaultLayout.HeapSize}");
 #endif
         }
 
-        public static ref readonly StorageLayout GetLayout(int typeId) => ref _layouts[typeId];
-
-        public static int GetHeapSize(int maxEntities)
+        private static FrameLayout BuildLayout(int maxEntities, IReadOnlyDictionary<int, int> maxCountOverrides,
+                                               HashSet<int> prunedSet)
         {
-            EnsureLayoutComputed(maxEntities);
-            return _heapSize;
+            var layouts = new StorageLayout[MaxTypeId + 1];
+            var registeredList = new List<int>();
+            int offset = 0;
+            for (int typeId = 1; typeId <= MaxTypeId; typeId++)
+            {
+                if (!_idToType.TryGetValue(typeId, out var type)) continue;
+                // Reservation pruning: skip typeIds inside the effective prune-set (denylist − core).
+                // A skipped typeId keeps layouts[typeId]=default (TotalSize 0) and stays out of the sorted
+                // typeIds → auto-elided from heap/serialize/hash/clear loops.
+                if (prunedSet != null && prunedSet.Contains(typeId)) continue;
+                int componentSize = _componentSizes[type];
+
+                // Sparse is entity-indexed (maxEntities); singletons hold at most one carrier,
+                // so dense/components shrink to a single slot. Non-singletons resolve a per-type
+                // maxCount cap (0 = unspecified = maxEntities); the singleton branch takes priority.
+                int slotCapacity = _isSingleton[typeId] ? 1 : ResolveSlotCapacity(typeId, maxEntities, maxCountOverrides);
+
+                int countOffset      = offset;
+                int sparseOffset     = AlignTo(countOffset + 4, kAlignment);
+                int denseOffset      = AlignTo(sparseOffset + maxEntities * 4, kAlignment);
+                int componentsOffset = AlignTo(denseOffset + slotCapacity * 4, kAlignment);
+                int end              = componentsOffset + slotCapacity * componentSize;
+
+                layouts[typeId] = new StorageLayout(typeId, maxEntities, slotCapacity, countOffset, sparseOffset,
+                                                    denseOffset, componentsOffset, componentSize,
+                                                    end - countOffset);
+                offset = AlignTo(end, kAlignment);   // Next storage boundary (Pack=4 mandate → 4-byte sufficient)
+                registeredList.Add(typeId);
+            }
+            int[] registeredSorted = registeredList.ToArray();   // Guaranteed ascending typeId order (loop order)
+            BuildCleanupTypeIdCaches(registeredSorted, out int[] cleanupClear, out int[] cleanupDestroy);
+            long fingerprint = ComputeLayoutFingerprint(maxEntities, registeredSorted, layouts);
+            return new FrameLayout(maxEntities, offset, fingerprint, layouts, registeredSorted, cleanupClear, cleanupDestroy);
         }
 
+        /// <summary>
+        /// Fingerprint of the default layout (0 without one; a simulation's own value is
+        /// <see cref="FrameLayout.LayoutFingerprint"/>): which component types are registered, and how each is
+        /// sized. Peers whose fingerprints differ CANNOT produce equal state hashes —
+        /// <c>Frame.CalculateHash</c> folds every registered type, including the ones with zero
+        /// instances, so the registered SET is itself hash input. This property therefore adds no
+        /// constraint; it names one that was previously visible only as an unexplained hash
+        /// difference. The motivating case: a Unity Editor session registers Editor-only test
+        /// assemblies' components, which a player build does not have, so Editor and player build
+        /// can never agree on a state hash even with an identical world.
+        /// Compare this between peers before chasing a state-hash divergence.
+        ///
+        /// Contents, despite the name: maxEntities + the registered type set's size, ids and IDENTITY
+        /// (full type name), each type's slot capacity and component size, and COMPONENT METADATA that
+        /// feeds per-tick state ([KlothoCleanup] mode). It is not a pure memory-layout hash — it is the
+        /// registry-derived determinism input, which is why a metadata-only difference has to change it.
+        ///
+        /// Historical note: the chained hash fold that preceded the layered one did NOT have
+        /// this property — an empty type contributed no bytes and was invisible, so a registry difference
+        /// stayed harmless until the day it silently became fatal. That is why the fingerprint is logged
+        /// unconditionally rather than behind a diagnostic flag.
+        /// </summary>
+        public static long LayoutFingerprint => _defaultLayout?.LayoutFingerprint ?? 0;
+
+        /// <summary>
+        /// Number of component types in the default LAYOUT (0 without one) — i.e. the set that
+        /// <c>Frame.CalculateHash</c> folds. Differs from <see cref="RegisteredTypeCount"/>, which
+        /// counts every scanned type including reservation-pruned ones.
+        /// </summary>
+        public static int LayoutTypeCount => _defaultLayout?.LayoutTypeCount ?? 0;
+
+        /// <summary>
+        /// Number of layout types declaring a <see cref="CleanupMode"/> other than None. Reported next
+        /// to <see cref="LayoutTypeCount"/> in fingerprint diagnostics: when the type counts match but
+        /// the fingerprints differ, this number tells a human whether component metadata is the cause.
+        /// </summary>
+        public static int CleanupTypeCount => _defaultLayout?.CleanupTypeCount ?? 0;
+
+        private static long ComputeLayoutFingerprint(int maxEntities, int[] registeredTypeIdsSorted, StorageLayout[] layouts)
+        {
+            ulong h = FPHash.FNV_OFFSET;
+            h = FPHash.Hash(h, maxEntities);
+            h = FPHash.Hash(h, registeredTypeIdsSorted.Length);
+            for (int i = 0; i < registeredTypeIdsSorted.Length; i++)
+            {
+                int typeId = registeredTypeIdsSorted[i];
+                ref readonly StorageLayout layout = ref layouts[typeId];
+                h = FPHash.Hash(h, typeId);
+                h = FPHash.Hash(h, HashTypeName(_idToType[typeId].FullName));
+                h = FPHash.Hash(h, layout.SlotCapacity);
+                h = FPHash.Hash(h, layout.ComponentSize);
+                // Component metadata that changes per-tick state: two builds disagreeing on a cleanup
+                // mode diverge from tick 0, so the mode has to be part of this value (the Ready
+                // exchange compares it before the first tick).
+                h = FPHash.Hash(h, (int)_cleanupMode[typeId]);
+            }
+            return (long)h;
+        }
+
+        /// <summary>
+        /// Explicit FNV over the characters. NOT string.GetHashCode(): that is randomized per
+        /// process, which would make two runs of the SAME build report different fingerprints.
+        /// </summary>
+        private static ulong HashTypeName(string name)
+        {
+            ulong h = FPHash.FNV_OFFSET;
+            for (int i = 0; i < name.Length; i++)
+                h = FPHash.Hash(h, (int)name[i]);
+            return h;
+        }
+
+        // The default layout's storage for typeId. Throws without a default layout: a simulation's
+        // layout is Frame.Layout / EcsSimulation.Layout, and silently answering for another one would be
+        // a misread.
+        public static ref readonly StorageLayout GetLayout(int typeId) => ref RequireDefaultLayout().Layouts[typeId];
+
+        public static int GetHeapSize(int maxEntities) => ResolveLegacyLayout(maxEntities).HeapSize;
+
+        private static FrameLayout RequireDefaultLayout()
+            => _defaultLayout ?? throw new InvalidOperationException(
+                "ComponentStorageRegistry has no default layout (EnsureLayoutComputed was not called). " +
+                "Read the simulation's own layout instead: Frame.Layout / EcsSimulation.Layout.");
+
+        /// <summary>
+        /// Whether a conflicting <see cref="EnsureLayoutComputed"/> may silently recompute the
+        /// layout instead of throwing. Test/editor convenience only.
+        /// <para>Defaults ON for editor, Unity-test and DEBUG builds — the configurations a test
+        /// runner uses — and OFF everywhere else, which reproduces exactly what the old
+        /// <c>#if UNITY_EDITOR || UNITY_INCLUDE_TESTS || DEBUG</c> did for shipping code. What it
+        /// adds is a way for a Release TEST run to opt in, which the compile-time form could not
+        /// offer: the symbol is evaluated when this assembly is built, so a Release `dotnet test`
+        /// linked against a Release runtime got the shipping behaviour and 170 fixtures failed on
+        /// a freeze conflict they never hit in Debug.</para>
+        /// <para><c>internal</c>, so only the assemblies named in InternalsVisibleTo can set it.
+        /// A shipping process has no way to turn it on and still throws.</para>
+        /// </summary>
+        internal static bool AllowLayoutRecompute =
+#if UNITY_EDITOR || UNITY_INCLUDE_TESTS || DEBUG
+            true;
+#else
+            false;
+#endif
+
         // === Test-only reset ===
-        // Completely removed in release builds — protects determinism.
-        // The Runtime asmdef AssemblyInfo.cs declares InternalsVisibleTo("xpTURN.Klotho.Tests").
-        [Conditional("UNITY_EDITOR")]
-        [Conditional("UNITY_INCLUDE_TESTS")]
-        [Conditional("DEBUG")]
+        // Reachable only through InternalsVisibleTo (Runtime's AssemblyInfo.cs names the test and
+        // editor assemblies), which is what keeps it out of shipping code.
+        //
+        // Deliberately NOT [Conditional]. It used to carry UNITY_EDITOR/UNITY_INCLUDE_TESTS/DEBUG,
+        // and [Conditional] removes the CALL, not the method — so in a Release `dotnet test` every
+        // `ResetForTesting()` in a fixture silently became a no-op. That did not fail loudly: it
+        // left the registry frozen from whichever test ran first, and the freeze guard in
+        // EnsureLayoutComputed then threw for 146 of the 149 Release failures. Worse, one test
+        // (Fingerprint_IsStable_ForTheSameLayout) still PASSED, because the reset that was
+        // supposed to force a from-scratch recompute vanished and it ended up comparing a frozen
+        // fingerprint with itself — asserting nothing, in the exact place that asserts the
+        // fingerprint is a pure function of its inputs rather than of process state.
+        //
+        // Determinism is protected by the two things that remain build-independent: the method is
+        // internal, and the automatic freeze relaxation below stays editor/test/debug-only, so a
+        // shipping build still throws on a conflicting EnsureLayoutComputed.
         internal static void ResetForTesting()
         {
             ResetForRecompute();
@@ -409,19 +631,49 @@ namespace xpTURN.Klotho.ECS
 
         // Automatic cross-fixture freeze relaxation path, limited to editor/test/debug builds.
         // Called directly when EnsureLayoutComputed is re-invoked with a different maxEntities.
-        // Separated because ResetForTesting is stripped in release via [Conditional] and cannot share its body.
+        // Kept separate from ResetForTesting: that one is an explicit test action allowed in any
+        // build, this one is an implicit rescue that must never happen in a shipping process.
         private static void ResetForRecompute()
         {
             _computedMaxEntities = -1;
             _frozen = false;
-            _layouts = null;
-            _heapSize = 0;
+            _typesFrozen = false;
+            _defaultLayout = null;   // live simulations keep their own FrameLayout instances
             _maxCountOverrides = null;   // next EnsureLayoutComputed re-supplies; prevents cross-fixture leak
             _prunedComponentTypeIds = null;   // next EnsureLayoutComputed re-supplies (same reason)
             _prunedSet = null;
-            _registeredTypeIdsSorted = Array.Empty<int>();
             _generation++;   // Bulk-invalidate TypeIdCache<T>
             // _typeToId / _idToType / _componentSizes / dispatch tables / _coreTypeIds are retained (ModuleInitializer-based)
+        }
+
+        // Split a layout's type set by cleanup mode, preserving ascending typeId order so the tick
+        // pass has no registration-order dependency. Empty array = no cleanup work, which the tick pass
+        // checks before doing anything.
+        private static void BuildCleanupTypeIdCaches(int[] registeredTypeIdsSorted, out int[] clearIds, out int[] destroyIds)
+        {
+            int clearCount = 0, destroyCount = 0;
+            for (int i = 0; i < registeredTypeIdsSorted.Length; i++)
+            {
+                switch (_cleanupMode[registeredTypeIdsSorted[i]])
+                {
+                    case CleanupMode.RemoveComponent: clearCount++; break;
+                    case CleanupMode.DestroyEntity:   destroyCount++; break;
+                }
+            }
+
+            clearIds   = clearCount   > 0 ? new int[clearCount]   : Array.Empty<int>();
+            destroyIds = destroyCount > 0 ? new int[destroyCount] : Array.Empty<int>();
+
+            int c = 0, d = 0;
+            for (int i = 0; i < registeredTypeIdsSorted.Length; i++)
+            {
+                int typeId = registeredTypeIdsSorted[i];
+                switch (_cleanupMode[typeId])
+                {
+                    case CleanupMode.RemoveComponent: clearIds[c++]   = typeId; break;
+                    case CleanupMode.DestroyEntity:   destroyIds[d++] = typeId; break;
+                }
+            }
         }
 
         // Pack=4 mandate → all storage and components are 4-byte aligned.
@@ -435,10 +687,10 @@ namespace xpTURN.Klotho.ECS
         // Resolves the dense/components slot cap for a non-singleton type (singletons are handled at the
         // call site and never reach here). Priority: config override map > build-baked per-type _maxCount
         // (0 = unspecified) > maxEntities. Every source clamps to maxEntities.
-        private static int ResolveSlotCapacity(int typeId, int maxEntities)
+        private static int ResolveSlotCapacity(int typeId, int maxEntities, IReadOnlyDictionary<int, int> maxCountOverrides)
         {
             // Config override takes priority over the build-baked attribute cap; both clamp to maxEntities.
-            if (_maxCountOverrides != null && _maxCountOverrides.TryGetValue(typeId, out int ov) && ov > 0)
+            if (maxCountOverrides != null && maxCountOverrides.TryGetValue(typeId, out int ov) && ov > 0)
                 return Math.Min(ov, maxEntities);
             int mc = _maxCount[typeId];
             return mc > 0 ? Math.Min(mc, maxEntities) : maxEntities;

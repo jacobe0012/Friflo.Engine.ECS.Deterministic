@@ -21,12 +21,20 @@ namespace xpTURN.Klotho.Deterministic.Navigation
     /// </summary>
     public class FPNavAvoidance
     {
+        /// <remarks><b>Defaults, not this instance's values</b> — sized from
+        /// <see cref="FPNavTuning.MaxOrcaLines"/> / <see cref="FPNavTuning.MaxNeighbors"/>.</remarks>
         public const int MAX_ORCA_LINES = 64;
+        /// <inheritdoc cref="MAX_ORCA_LINES"/>
         public const int MAX_NEIGHBORS = 16;
 
         // Obstacle line budget. Reserves MAX_NEIGHBORS slots for agent lines so obstacle
         // lines (filled first) can never starve agent-to-agent avoidance.
         public const int MAX_OBST_LINES = MAX_ORCA_LINES - MAX_NEIGHBORS;
+
+        private readonly FPNavTuning _tuning;
+
+        /// <summary>The sizes this instance was built with (see <see cref="FPNavTuning"/>).</summary>
+        public FPNavTuning Tuning => _tuning;
 
         // Load-time coordinate range guard: keeps FP64 (Q32.32) products off the saturation
         // range. Products of two values must stay below ~sqrt(2^31) ~= 46340.
@@ -66,12 +74,25 @@ namespace xpTURN.Klotho.Deterministic.Navigation
         private int _orcaLineCount;
 
         // Neighbor selection buffers (avoid per-frame allocation)
-        private readonly FP64[] _neighborDistSqr = new FP64[MAX_NEIGHBORS];
-        private readonly int[] _neighborIndices = new int[MAX_NEIGHBORS];
+        private readonly FP64[] _neighborDistSqr;
+        private readonly int[] _neighborIndices;
         private int _neighborCount;
 
+        // Agent broad phase for the neighbour scan (Begin/EndAgentNeighborQueries). Sized in the
+        // constructor for FPNavTuning.MaxAgents agents, so a system tuned to its largest agent count
+        // never allocates in the tick; a larger entityCount grows them once. Not part of any state.
+        private readonly FPNavAgentGrid _agentGrid = new FPNavAgentGrid();
+        private FPVector2[] _agentPos;                 // XZ snapshot, by agent index
+        private int[] _neighborCandidates;             // gate-passing indices, one query
+        private FP64[] _neighborCandidateDistSqr;      // by agent index, one query
+        private bool _agentGridActive;
+        private EntityRef[] _agentGridEntities;
+        private int _agentGridCount;
+        private FP64 _agentGridNeighborDist;
+        private bool _lastNeighborPathWasGrid;
+
         // Projected constraint buffer for LinearProgram3 (RVO2 projLines) — zero-GC
-        private readonly FPOrcaLine[] _projLines = new FPOrcaLine[MAX_ORCA_LINES];
+        private readonly FPOrcaLine[] _projLines;
         private int _infeasibleCount;
 
         // Static obstacle data (loaded once via LoadObstacles, tick-independent)
@@ -80,8 +101,8 @@ namespace xpTURN.Klotho.Deterministic.Navigation
         private int _numObstLines;
 
         // Obstacle neighbor selection buffers (sorted by point-segment distSq; nearest-first)
-        private readonly FP64[] _obstNeighborDistSqr = new FP64[MAX_OBST_LINES];
-        private readonly int[] _obstNeighborIndices = new int[MAX_OBST_LINES];
+        private readonly FP64[] _obstNeighborDistSqr;
+        private readonly int[] _obstNeighborIndices;
         private int _obstNeighborCount;
 
         // Hot-path event counter (no logging on the tick path — GC 0)
@@ -122,15 +143,41 @@ namespace xpTURN.Klotho.Deterministic.Navigation
         public int DebugSelectedObstacleCount => _obstNeighborCount;
         public bool DebugLastObstaclePathWasGraph => _lastObstaclePathWasGraph;
 
-        public FPNavAvoidance()
+        /// <summary>Whether the last ComputeNewVelocity took its agent neighbours from the grid
+        /// (<see cref="BeginAgentNeighborQueries"/>) rather than the all-agents scan. Diagnostic.</summary>
+        public bool DebugLastNeighborPathWasGrid => _lastNeighborPathWasGrid;
+
+        // Neighbours chosen by the last ComputeNewVelocity, nearest first (tests compare paths).
+        internal int[] DebugNeighborIndices => _neighborIndices;
+        internal FP64[] DebugNeighborDistSqr => _neighborDistSqr;
+        internal int DebugNeighborCount => _neighborCount;
+
+        // Test hook: when set, BeginAgentNeighborQueries indexes nothing and every scan is the
+        // all-agents one — the reference a grid-vs-scan equivalence test runs side by side.
+        internal bool DebugDisableAgentGrid;
+
+        public FPNavAvoidance(FPNavTuning? tuning = null)
         {
+            _tuning = tuning ?? FPNavTuning.Default;
+            _tuning.Validate();
+
+            _neighborDistSqr = new FP64[_tuning.MaxNeighbors];
+            _neighborIndices = new int[_tuning.MaxNeighbors];
+            _projLines = new FPOrcaLine[_tuning.MaxOrcaLines];
+            _obstNeighborDistSqr = new FP64[_tuning.MaxObstLines];
+            _obstNeighborIndices = new int[_tuning.MaxObstLines];
+            _agentPos = new FPVector2[_tuning.MaxAgents];
+            _neighborCandidates = new int[_tuning.MaxAgents];
+            _neighborCandidateDistSqr = new FP64[_tuning.MaxAgents];
+            _agentGrid.EnsureCapacity(_tuning.MaxAgents);
+
             NeighborDist = FP64.FromInt(5);
             TimeHorizon = FP64.FromInt(3);
             // Static walls do not move, so a short anticipation window suffices; a long one turns
             // every wall within TimeHorizonObst*speed+radius into a hard LP constraint and traps
             // path-following agents in corners/corridors (measured: 1.0 stalls, <=0.25 reaches).
             TimeHorizonObst = FP64.FromDouble(0.25);
-            _orcaLines = new FPOrcaLine[MAX_ORCA_LINES];
+            _orcaLines = new FPOrcaLine[_tuning.MaxOrcaLines];
             _orcaLineCount = 0;
         }
 
@@ -139,7 +186,7 @@ namespace xpTURN.Klotho.Deterministic.Navigation
         /// </summary>
         private void InsertNeighbor(int index, FP64 distSqr)
         {
-            if (_neighborCount < MAX_NEIGHBORS)
+            if (_neighborCount < _neighborIndices.Length)
             {
                 // Buffer not full — insert in sorted position
                 int pos = _neighborCount;
@@ -169,33 +216,220 @@ namespace xpTURN.Klotho.Deterministic.Navigation
         }
 
         /// <summary>
+        /// Indexes the agents' positions so the neighbour scan of every following
+        /// <see cref="ComputeNewVelocity(int, ref Frame, EntityRef[], int, FP64, int[], int, bool)"/>
+        /// on the same <paramref name="entities"/> / <paramref name="entityCount"/> visits only nearby
+        /// agents instead of all of them. The selected neighbours — set, order, distances — are
+        /// identical to the all-agents scan; only the cost changes.
+        /// </summary>
+        /// <remarks>
+        /// <para><b>The positions are snapshotted here.</b> Until <see cref="EndAgentNeighborQueries"/>
+        /// no agent in the array may move. <see cref="FPNavAgentSystem.Update"/> brackets its
+        /// avoidance pass this way: that pass writes only <c>DesiredVelocity</c>, positions change in
+        /// the movement pass after it. A call for an agent whose position no longer matches the
+        /// snapshot falls back to the full scan, but a moved NEIGHBOUR cannot be detected — keep the
+        /// bracket tight.</para>
+        ///
+        /// <para>Calls with a different array or count, or after <see cref="NeighborDist"/> changed,
+        /// use the full scan. So does the whole bracket when the agents span 2^15 m or more on an axis
+        /// (see <c>FPNavAgentGrid</c>: past that, FP64 squared distances can wrap, and the full scan's
+        /// result is kept as it is). <see cref="DebugLastNeighborPathWasGrid"/> tells which path ran.</para>
+        ///
+        /// <para>Allocation-free up to <see cref="FPNavTuning.MaxAgents"/> agents (buffers are sized in the
+        /// constructor); a larger <paramref name="entityCount"/> grows them once.</para>
+        /// </remarks>
+        internal void BeginAgentNeighborQueries(ref Frame frame, EntityRef[] entities, int entityCount)
+        {
+            _agentGridActive = false;
+            _agentGridEntities = null;
+            _agentGridCount = 0;
+            if (entities == null || entityCount <= 0 || DebugDisableAgentGrid)
+                return;
+
+            // Reach of the exact gate below: distSqr = T(dx²) + T(dy²) <= T(nd²) (T = truncated
+            // FP64 product, no wrap inside the grid's extent guard) gives |dx|, |dy| < |nd| + 2^-16.
+            // REACH_MARGIN is wider than that. A saturated nd² accepts everything: no grid.
+            FP64 nd = NeighborDist;
+            if (nd.RawValue == long.MinValue || nd * nd == FP64.MaxValue)
+                return;
+            FP64 reach = FP64.Abs(nd) + FPNavAgentGrid.REACH_MARGIN;
+
+            if (_agentPos.Length < entityCount)
+            {
+                int doubled = _agentPos.Length * 2;
+                int n = entityCount > doubled ? entityCount : doubled;
+                _agentPos = new FPVector2[n];
+                _neighborCandidates = new int[n];
+                _neighborCandidateDistSqr = new FP64[n];
+            }
+            for (int i = 0; i < entityCount; i++)
+                _agentPos[i] = frame.GetReadOnly<NavAgentComponent>(entities[i]).Position.ToXZ();
+
+            if (!_agentGrid.Build(_agentPos, entityCount, reach))
+                return;
+
+            _agentGridActive = true;
+            _agentGridEntities = entities;
+            _agentGridCount = entityCount;
+            _agentGridNeighborDist = nd;
+        }
+
+        /// <summary>Ends the bracket opened by <see cref="BeginAgentNeighborQueries"/>.</summary>
+        internal void EndAgentNeighborQueries()
+        {
+            _agentGridActive = false;
+            _agentGridEntities = null;
+            _agentGridCount = 0;
+            _agentGrid.Invalidate();
+        }
+
+        private bool AgentGridServes(int agentIdx, EntityRef[] entities, int entityCount, FPVector2 agentPosXZ)
+            => _agentGridActive
+               && ReferenceEquals(entities, _agentGridEntities)
+               && entityCount == _agentGridCount
+               && NeighborDist == _agentGridNeighborDist
+               && (uint)agentIdx < (uint)entityCount
+               && _agentPos[agentIdx] == agentPosXZ;
+
+        /// <summary>
+        /// The reference neighbour scan: every agent, ascending index, exact gate, InsertNeighbor.
+        /// </summary>
+        private void SelectNeighborsBruteForce(int agentIdx, ref Frame frame, EntityRef[] entities,
+            int entityCount, FPVector2 agentPosXZ, FP64 neighborDistSqrMax)
+        {
+            _neighborCount = 0;
+            for (int i = 0; i < entityCount; i++)
+            {
+                if (i == agentIdx)
+                    continue;
+
+                ref var other = ref frame.Get<NavAgentComponent>(entities[i]);
+                FP64 distSqr = (other.Position.ToXZ() - agentPosXZ).sqrMagnitude;
+
+                if (distSqr > neighborDistSqrMax)
+                    continue;
+
+                InsertNeighbor(i, distSqr);
+            }
+        }
+
+        /// <summary>
+        /// Same selection as <see cref="SelectNeighborsBruteForce"/>, candidates from the grid.
+        /// </summary>
+        /// <remarks>
+        /// <para>Why it is identical. InsertNeighbor keeps the first <c>MaxNeighbors</c> of a STABLE
+        /// sort by distSqr of everything it is fed (strict <c>&lt;</c> both when shifting and when
+        /// replacing the farthest of a full buffer: an equal distance never displaces an earlier
+        /// arrival). So its output depends on the set of candidates that pass the gate and on their
+        /// arrival order among equal distances — and on nothing else.</para>
+        /// <para>The set: the grid block is a superset of every agent within reach, and each one is
+        /// put through the same gate on the same values (positions snapshotted in Begin, this agent's
+        /// checked against the frame), so exactly the same agents pass. The order: the passing
+        /// indices are sorted ascending before they are fed, which is the order the full scan feeds
+        /// them in.</para>
+        /// </remarks>
+        private void SelectNeighborsFromGrid(int agentIdx, FPVector2 agentPosXZ, FP64 neighborDistSqrMax)
+        {
+            int[] sorted = _agentGrid.Sorted;
+            int[] cellStart = _agentGrid.CellStart;
+            int width = _agentGrid.Width;
+            _agentGrid.GetBlock(agentIdx, out int x0, out int x1, out int y0, out int y1);
+
+            int candidateCount = 0;
+            for (int y = y0; y <= y1; y++)
+            {
+                int row = y * width;
+                int end = cellStart[row + x1 + 1];
+                for (int k = cellStart[row + x0]; k < end; k++)
+                {
+                    int i = sorted[k];
+                    if (i == agentIdx)
+                        continue;
+
+                    FP64 distSqr = (_agentPos[i] - agentPosXZ).sqrMagnitude;
+                    if (distSqr > neighborDistSqrMax)
+                        continue;
+
+                    _neighborCandidates[candidateCount] = i;
+                    _neighborCandidateDistSqr[i] = distSqr;
+                    candidateCount++;
+                }
+            }
+
+            // Indices are unique, so any correct sort gives the one ascending order.
+            FPNavAgentGrid.SortAscending(_neighborCandidates, candidateCount);
+
+            _neighborCount = 0;
+            for (int c = 0; c < candidateCount; c++)
+            {
+                int i = _neighborCandidates[c];
+                InsertNeighbor(i, _neighborCandidateDistSqr[i]);
+            }
+        }
+
+        /// <summary>
         /// Loads static obstacles from polygon rings into the flat obstacle array. Rings may be
         /// convex or non-convex; the caller guarantees the winding convention (free space on the
         /// right of each edge's unitDir): solid blocks CCW, walkable-boundary loops CW.
-        /// Load-time only (tick-independent); (re)allocation here is fine — the hot path stays GC-0.
         /// polygonOffsets holds the start index of each ring; ring p spans
         /// [polygonOffsets[p], polygonOffsets[p+1]) (or vertices.Length for the last ring).
         /// A trailing CSR-style sentinel entry (== vertices.Length) is tolerated.
+        ///
+        /// <para>This form takes both arrays at their exact length, which is what a caller that
+        /// built the rings itself has — procedural terrain blocks, a hand-written test fixture.
+        /// The navmesh boundary path uses <see cref="LoadObstacles(FPVector2[], int, int[], int)"/>
+        /// instead, because its arrays are reused across rebakes and come back oversized.</para>
+        ///
+        /// <para>Discrete-event scope, not per-tick: re-run whenever the geometry is replaced, which
+        /// on a game with runtime rebake means every building placement. The hot path stays GC-0
+        /// regardless — the allocation here is the obstacle array, and it only grows.</para>
         /// </summary>
         public void LoadObstacles(FPVector2[] vertices, int[] polygonOffsets)
+            => LoadObstacles(vertices, vertices?.Length ?? 0,
+                             polygonOffsets, polygonOffsets?.Length ?? 0);
+
+        /// <summary>
+        /// <inheritdoc cref="LoadObstacles(FPVector2[], int[])" path="/summary/node()[1]"/>
+        ///
+        /// <para>The counted form. Both arrays may be longer than the data in them, which is what
+        /// lets the navmesh extractor hand over a working buffer it reuses across rebakes rather
+        /// than a fresh exact-size one every time — on a large stage that is a quarter of a
+        /// megabyte per building placement.</para>
+        ///
+        /// <para><paramref name="polygonCount"/> is the number of RINGS and does not count a
+        /// trailing sentinel. The two-argument form derives both counts from the arrays' lengths,
+        /// which is why a sentinel is merely tolerated there rather than expected.</para>
+        /// </summary>
+        /// <param name="vertexCount">Live entries in <paramref name="vertices"/>; the rest is ignored.</param>
+        /// <param name="polygonCount">Number of rings in <paramref name="polygonOffsets"/>.</param>
+        public void LoadObstacles(FPVector2[] vertices, int vertexCount,
+            int[] polygonOffsets, int polygonCount)
         {
             _obstacleLoadGeneration++;
 
-            if (vertices == null || vertices.Length == 0)
+            if (vertices == null || vertexCount <= 0)
             {
                 _obstacleCount = 0;
                 return;
             }
 
-            int n = vertices.Length;
+            if (vertexCount > vertices.Length)
+                throw new System.ArgumentException(
+                    $"FPNavAvoidance.LoadObstacles: vertexCount {vertexCount} exceeds the array's {vertices.Length}");
+            if (polygonOffsets != null && polygonCount > polygonOffsets.Length)
+                throw new System.ArgumentException(
+                    $"FPNavAvoidance.LoadObstacles: polygonCount {polygonCount} exceeds the array's {polygonOffsets.Length}");
+
+            int n = vertexCount;
             if (_obstacles == null || _obstacles.Length < n)
                 _obstacles = new FPObstacleVertex[n];
 
-            int polyCount = (polygonOffsets != null && polygonOffsets.Length > 0) ? polygonOffsets.Length : 1;
+            bool haveRings = polygonOffsets != null && polygonCount > 0;
+            int polyCount = haveRings ? polygonCount : 1;
             for (int p = 0; p < polyCount; p++)
             {
-                int start = (polygonOffsets != null && polygonOffsets.Length > 0) ? polygonOffsets[p] : 0;
-                int end = (polygonOffsets != null && p + 1 < polyCount) ? polygonOffsets[p + 1] : n;
+                int start = haveRings ? polygonOffsets[p] : 0;
+                int end = (haveRings && p + 1 < polyCount) ? polygonOffsets[p + 1] : n;
 
                 for (int i = start; i < end; i++)
                 {
@@ -238,7 +472,7 @@ namespace xpTURN.Klotho.Deterministic.Navigation
         /// </summary>
         private void InsertObstacleNeighbor(int index, FP64 distSqr)
         {
-            if (_obstNeighborCount < MAX_OBST_LINES)
+            if (_obstNeighborCount < _obstNeighborIndices.Length)
             {
                 int pos = _obstNeighborCount;
                 while (pos > 0 && distSqr < _obstNeighborDistSqr[pos - 1])
@@ -354,9 +588,24 @@ namespace xpTURN.Klotho.Deterministic.Navigation
                 }
                 return false;
             }
-            else if (s >= FP64.Zero && s < FP64.One && distSqLine <= radiusSq)
+            else if (s >= FP64.Zero && s <= FP64.One && distSqLine <= radiusSq)
             {
-                // Collision with the segment interior.
+                // Collision with the segment interior — and `s <= One` rather than `s < One`
+                // deliberately, because the closed end is a hole between the three guards above.
+                //
+                // At s == 1 the agent's projection is exactly on obstacle2, so distSqLine ==
+                // distSq2 identically. The right-vertex guard needs s > 1 and this one used to need
+                // s < 1, so that configuration fell through to the leg computation below, where the
+                // divisor is distSq2 — zero when the agent stands ON the vertex, and smaller than
+                // radiusSq when it stands inside the vertex's clearance, which reaches
+                // Sqrt(negative) first. Both threw. Neither is exotic: agent positions and obstacle
+                // ring vertices live on the same snap lattice, and a runtime rebake can put a new
+                // hole ring where an agent already stands.
+                //
+                // The closed end is also what makes the two ends of a segment agree. s == 0 was
+                // always caught here (`s >= Zero`), and every shared ring vertex is one segment's
+                // end and the next one's start — so the same position was handled through one and
+                // fatal through the other.
                 line.point = FPVector2.Zero;
                 line.direction = -obstacle1.unitDir;
                 return true;
@@ -679,7 +928,7 @@ namespace xpTURN.Klotho.Deterministic.Navigation
 
                 for (int n = 0; n < _obstNeighborCount; n++)
                 {
-                    if (_orcaLineCount >= MAX_OBST_LINES)
+                    if (_orcaLineCount >= _tuning.MaxObstLines)
                     {
                         _obstLineOverflowCount++;
                         break;
@@ -696,23 +945,19 @@ namespace xpTURN.Klotho.Deterministic.Navigation
             }
 
             // Select up to MAX_NEIGHBORS closest neighbors
-            _neighborCount = 0;
-            for (int i = 0; i < entityCount; i++)
+            if (AgentGridServes(agentIdx, entities, entityCount, agentPosXZ))
             {
-                if (i == agentIdx)
-                    continue;
-
-                ref var other = ref frame.Get<NavAgentComponent>(entities[i]);
-                FP64 distSqr = (other.Position.ToXZ() - agentPosXZ).sqrMagnitude;
-
-                if (distSqr > neighborDistSqrMax)
-                    continue;
-
-                InsertNeighbor(i, distSqr);
+                _lastNeighborPathWasGrid = true;
+                SelectNeighborsFromGrid(agentIdx, agentPosXZ, neighborDistSqrMax);
+            }
+            else
+            {
+                _lastNeighborPathWasGrid = false;
+                SelectNeighborsBruteForce(agentIdx, ref frame, entities, entityCount, agentPosXZ, neighborDistSqrMax);
             }
 
             // Build ORCA lines from selected neighbors
-            for (int n = 0; n < _neighborCount && _orcaLineCount < MAX_ORCA_LINES; n++)
+            for (int n = 0; n < _neighborCount && _orcaLineCount < _tuning.MaxOrcaLines; n++)
             {
                 int i = _neighborIndices[n];
                 ref var other = ref frame.Get<NavAgentComponent>(entities[i]);

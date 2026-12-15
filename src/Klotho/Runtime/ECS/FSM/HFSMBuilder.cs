@@ -27,6 +27,7 @@ namespace xpTURN.Klotho.ECS.FSM
             public int StateId;
             public int ParentId;
             public int DefaultChildId;
+            public string Name;
             public AIAction[] OnEnterActions;
             public AIAction[] OnUpdateActions;
             public AIAction[] OnExitActions;
@@ -79,6 +80,14 @@ namespace xpTURN.Klotho.ECS.FSM
             return root;
         }
 
+        /// <summary>Validates and assembles the graph like <see cref="Build"/>, without registering it in the
+        /// global <see cref="HFSMRoot"/> registry. Drive it with the <see cref="HFSMManager"/> overloads that
+        /// take an <see cref="HFSMRoot"/> — a per-room or per-map graph that never touches the shared registry.
+        /// The entity stores <see cref="HFSMRoot.RootId"/>, and the root-taking overloads reject a root of another
+        /// id. Rooms may build the same graph under the same id; passing each entity its own room's root is then
+        /// the caller's part, since roots that share an id cannot be told apart.</summary>
+        public HFSMRoot BuildIsolated(bool strict = false) => BuildRoot(strict);
+
         private HFSMRoot BuildRoot(bool strict)
         {
             if (!_defaultSet)
@@ -101,6 +110,7 @@ namespace xpTURN.Klotho.ECS.FSM
                 throw new HFSMValidationException($"Default state {_defaultStateId} not declared in HFSM root {_rootId}");
 
             // Reference integrity + advisory findings (declaration order = deterministic).
+            var seenNames = new Dictionary<string, int>(StringComparer.Ordinal);
             foreach (var s in _states)
             {
                 if (s.ParentId >= 0 && !byId.ContainsKey(s.ParentId))
@@ -117,6 +127,14 @@ namespace xpTURN.Klotho.ECS.FSM
                         Advisory(strict, $"State {s.StateId} has a self-transition (priority {t.Priority}) in HFSM root {_rootId}");
                     if (!seenPriorities.Add(t.Priority))
                         Advisory(strict, $"State {s.StateId} has duplicate transition priority {t.Priority} in HFSM root {_rootId}");
+                }
+
+                if (s.Name != null)
+                {
+                    if (seenNames.TryGetValue(s.Name, out int firstId))
+                        Advisory(strict, $"States {firstId} and {s.StateId} share the name \"{s.Name}\" in HFSM root {_rootId}");
+                    else
+                        seenNames.Add(s.Name, s.StateId);
                 }
             }
 
@@ -137,6 +155,7 @@ namespace xpTURN.Klotho.ECS.FSM
                     StateId         = s.StateId,
                     ParentId        = s.ParentId,
                     DefaultChildId  = s.DefaultChildId,
+                    Name            = s.Name,
                     OnEnterActions  = s.OnEnterActions,
                     OnUpdateActions = s.OnUpdateActions,
                     OnExitActions   = s.OnExitActions,
@@ -373,6 +392,17 @@ namespace xpTURN.Klotho.ECS.FSM
                 return this;
             }
 
+            /// <summary>Sets the current state's display name (<see cref="HFSMStateNode.Name"/>). May be called at most once.</summary>
+            public StateBuilder Named(string name)
+            {
+                if (_def.Name != null)
+                    throw new HFSMValidationException($"State {_def.StateId} Named set more than once in HFSM root {_builder._rootId}");
+                if (string.IsNullOrWhiteSpace(name))
+                    throw new HFSMValidationException($"State {_def.StateId} name must not be null or blank in HFSM root {_builder._rootId}");
+                _def.Name = name;
+                return this;
+            }
+
             /// <summary>Adds a transition. Higher priority is evaluated first (Build sorts stably by descending priority).
             /// Multiple transitions to the same target are allowed.</summary>
             public StateBuilder To(int targetStateId, HFSMDecision decision, int priority, int eventId = 0)
@@ -393,6 +423,9 @@ namespace xpTURN.Klotho.ECS.FSM
 
             /// <summary>Validates, sorts, and registers the graph.</summary>
             public HFSMRoot Build(bool strict = false) => _builder.Build(strict);
+
+            /// <summary>Validates and assembles the graph without global registration.</summary>
+            public HFSMRoot BuildIsolated(bool strict = false) => _builder.BuildIsolated(strict);
         }
     }
 }

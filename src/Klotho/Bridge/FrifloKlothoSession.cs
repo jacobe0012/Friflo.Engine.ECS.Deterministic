@@ -301,7 +301,8 @@ public sealed class FrifloKlothoSession : IDisposable
 /// Separate from the main callback interface because it is optional: a simulation driven purely by
 /// its systems has no commands to apply. It runs before the systems, once per execution of a tick —
 /// including every re-execution during a rollback, so it must depend only on the store and the
-/// commands it is given.
+/// commands it is given. The list and its pooled commands are valid only during this callback.
+/// Copy any values needed by later systems into the store before returning.
 /// </remarks>
 public interface IFrifloCommandApplier
 {

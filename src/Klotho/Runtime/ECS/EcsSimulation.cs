@@ -13,15 +13,22 @@ namespace xpTURN.Klotho.ECS
     /// ISimulation implementation — owns Frame + SystemRunner.
     /// Can be injected via the ISimulation interface without modifying KlothoEngine code.
     /// </summary>
-    public class EcsSimulation : ISimulation
+    public class EcsSimulation : ISimulation, IParticipantSource
     {
         private IKLogger _logger;
+        private readonly FrameLayout _layout;
         private Frame _frame;
         private readonly SystemRunner _systemRunner;
         private readonly FrameRingBuffer _ringBuffer;
         private readonly int _deltaTimeMs;
         private byte[] _hashBuffer = Array.Empty<byte>();
         private IDataAssetRegistryBuilder _registryBuilder;
+
+        /// <summary>This simulation's immutable component layout, shared by its live frame and rollback ring.</summary>
+        public FrameLayout Layout => _layout;
+
+        /// <summary>A standalone <see cref="Frame"/> on this simulation's layout (e.g. a <see cref="CaptureStateTo"/> target).</summary>
+        public Frame CreateCompatibleFrame() => new Frame(_layout, _logger);
 
         // Desync-diagnostic hash history. _breakdown is the reusable layered-hash scratch that
         // GetStateHash fills when history is enabled; _hashHistory is the numeric ring, built lazily once
@@ -106,24 +113,23 @@ namespace xpTURN.Klotho.ECS
             if (assetRegistry != null && registryBuilder != null)
                 throw new ArgumentException("Cannot specify both assetRegistry and registryBuilder.");
 
-            // Freeze the component layout with the config maxCount overrides + reservation-pruning denylist
-            // before any Frame is built (the Frame ctor's no-arg EnsureLayoutComputed is then idempotent).
-            // Single seam for the process-global layout inputs.
-            ComponentStorageRegistry.EnsureLayoutComputed(maxEntities, maxCountOverrides, prunedComponentTypeIds);
+            // This simulation's own layout from its config inputs (maxCount overrides + reservation-pruning
+            // denylist). Fixed for its lifetime and independent of other simulations in the process.
+            _layout = ComponentStorageRegistry.ComputeLayout(maxEntities, maxCountOverrides, prunedComponentTypeIds);
 
             _logger = logger;
             if (assetRegistry != null)
             {
                 _registryBuilder = null;
-                _frame = new Frame(maxEntities, _logger, assetRegistry);
+                _frame = new Frame(_layout, _logger, assetRegistry);
             }
             else
             {
                 _registryBuilder = registryBuilder ?? new DataAssetRegistry();
-                _frame = new Frame(maxEntities, _logger, _registryBuilder);
+                _frame = new Frame(_layout, _logger, _registryBuilder);
             }
             _systemRunner = new SystemRunner();
-            _ringBuffer = new FrameRingBuffer(maxRollbackTicks, maxEntities, _logger);
+            _ringBuffer = new FrameRingBuffer(maxRollbackTicks, _layout, _logger);
             _deltaTimeMs = deltaTimeMs;
         }
 
@@ -138,9 +144,11 @@ namespace xpTURN.Klotho.ECS
         /// <summary>
         /// Registers a system. Adds the desired system from outside to match the Phase.
         /// </summary>
-        public void AddSystem(object system, SystemPhase phase)
+        /// <param name="group">Optional perf-report group label (diagnostic only — see
+        /// <see cref="SystemRunner.AddSystem"/>). Does not affect execution order or determinism.</param>
+        public void AddSystem(object system, SystemPhase phase, string group = null)
         {
-            _systemRunner.AddSystem(system, phase);
+            _systemRunner.AddSystem(system, phase, group);
             if (system is ISnapshotParticipant sp)
                 _snapshotParticipants.Add(sp);
         }
@@ -189,6 +197,9 @@ namespace xpTURN.Klotho.ECS
             _frame.DeltaTimeMs = _deltaTimeMs;
             _frame.OnEntityCreated   = entity => _systemRunner.OnEntityCreated(ref _frame, entity);
             _frame.OnEntityDestroyed = entity => _systemRunner.OnEntityDestroyed(ref _frame, entity);
+            // Component signals: only the executing frame gets these (ring slots stay silent).
+            _frame.SignalSink  = _systemRunner;
+            _frame.SignalMasks = _systemRunner.SignalMasks;
             _systemRunner.Init(ref _frame);
         }
 
@@ -203,7 +214,13 @@ namespace xpTURN.Klotho.ECS
                 _systemRunner.RunCommandSystems(ref _frame, cmd);
 
                 if (cmd is Core.PlayerJoinCommand joinCmd)
+                {
+                    // Order is load-bearing: the join notification seeds join-time world state from this
+                    // player's verified data, so that data has to be adopted first. On playback the command
+                    // is the only source — there is no network service to ask.
+                    OnPlayerJoinedEntitlement?.Invoke(joinCmd.JoinedPlayerId, joinCmd.Entitlement);
                     OnPlayerJoined(joinCmd.JoinedPlayerId, _frame.Tick);
+                }
             }
 
             // Phase.Update → PostUpdate → LateUpdate
@@ -357,7 +374,7 @@ namespace xpTURN.Klotho.ECS
         // and sizes the reusable breakdown so GetStateHash fills it allocation-free.
         private void EnsureHashRing()
         {
-            int typeCount = ComponentStorageRegistry.RegisteredTypeIdsSorted.Length;
+            int typeCount = _layout.RegisteredTypeIdsSorted.Length;
             int pc = _snapshotParticipants.Count;
             if (_hashHistory == null || _hashHistory.TypeCount != typeCount || _hashHistory.ParticipantCount != pc)
             {
@@ -439,7 +456,7 @@ namespace xpTURN.Klotho.ECS
             _lastFlushedDumpTick = dumpTick;
 
             logger.KInformation($"[Desync][Diag][History] dumpTick={dumpTick} depth={n}");
-            var typeIds = ComponentStorageRegistry.RegisteredTypeIdsSorted;
+            var typeIds = _layout.RegisteredTypeIdsSorted;
             var sb = new System.Text.StringBuilder(256);
             for (int i = 0; i < n; i++)
             {
@@ -520,9 +537,20 @@ namespace xpTURN.Klotho.ECS
         }
 
         /// <summary>
+        /// typeId for a positional index into this simulation's breakdown component arrays, or -1 when out
+        /// of range. Positions are only meaningful against the layout that produced them.
+        /// </summary>
+        public int GetComponentTypeIdAt(int index)
+        {
+            var typeIds = _layout.RegisteredTypeIdsSorted;
+            return (uint)index < (uint)typeIds.Length ? typeIds[index] : -1;
+        }
+
+        /// <summary>
         /// Registry typeId for a positional index into a breakdown's component arrays, or -1 when out of
         /// range. The wire carries typeIds, not positions: a position is only meaningful against the
-        /// exact registry that produced it.
+        /// exact registry that produced it. Reads the registry's default layout; a simulation's own
+        /// positions are <see cref="GetComponentTypeIdAt"/>.
         /// </summary>
         public static int ComponentTypeIdAt(int index)
         {
@@ -552,7 +580,7 @@ namespace xpTURN.Klotho.ECS
 
             GetStateHash(_breakdown);   // fills + sizes _breakdown
 
-            var typeIds = ComponentStorageRegistry.RegisteredTypeIdsSorted;
+            var typeIds = _layout.RegisteredTypeIdsSorted;
             logger.KLog(logLevel, $"[Desync][Diag][{label}] tick={_frame.Tick} total=0x{_breakdown.Total:X16} frame=0x{_breakdown.FrameHash:X16} components={typeIds.Length} systems={_snapshotParticipants.Count}");
             for (int i = 0; i < typeIds.Length; i++)
             {
@@ -693,6 +721,17 @@ namespace xpTURN.Klotho.ECS
 
         public event Action<int> OnPlayerJoinedNotification;
 
+        /// <summary>
+        /// A join command's per-player verified data (entitlement bytes, or null when none was issued),
+        /// raised immediately BEFORE <see cref="OnPlayerJoinedNotification"/>.
+        ///
+        /// <para>Separate from the notification because that one is an <c>ISimulation</c> contract every
+        /// simulation double implements; this is the ECS path's extra, and only the engine listens. It
+        /// exists so a replay — which has no network service to ask — can seed join-time world state from
+        /// the same bytes the live match used.</para>
+        /// </summary>
+        public event Action<int, byte[]> OnPlayerJoinedEntitlement;
+
         public void OnPlayerJoined(int playerId, int tick)
         {
             OnPlayerJoinedNotification?.Invoke(playerId);
@@ -704,5 +743,15 @@ namespace xpTURN.Klotho.ECS
         /// Direct ECS Frame access (for testing/debugging)
         /// </summary>
         public Frame Frame => _frame;
+
+        // The participant slots are dense-packed, so ComponentsSpan[0..Count) are the live ones.
+        bool IParticipantSource.TryCollectParticipantIds(List<int> into)
+        {
+            var slots = _frame.GetStorage<SessionParticipantComponent>();
+            var components = slots.ComponentsSpan;
+            for (int i = 0; i < slots.Count; i++)
+                into.Add(components[i].PlayerId);
+            return true;
+        }
     }
 }

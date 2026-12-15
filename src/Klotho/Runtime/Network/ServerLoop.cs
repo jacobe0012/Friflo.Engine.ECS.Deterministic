@@ -13,10 +13,18 @@ namespace xpTURN.Klotho.Network
     /// </summary>
     public class ServerLoop
     {
-        private const int STRAGGLER_OVERLOAD_THRESHOLD = 10;
+        // Force-close threshold, read against Room's sliding window (Room.StragglerWindowCycles = 64),
+        // NOT a lifetime total. 32/64 sets the "persistently bad" line at a 50% straggle rate, and the
+        // two numbers only mean something together — changing the window without this, or this without
+        // the window, silently moves that rate.
+        private const int STRAGGLER_OVERLOAD_THRESHOLD = 32;
         private const int DRIFT_LOG_INTERVAL_TICKS = 1000;
         private const int BUDGET_MARGIN_MS = 2;
         private const int UNROUTED_CLEANUP_INTERVAL_MS = 1000;
+
+        // Budget-collapse detection. Both conditions must hold — see IsBudgetCollapsed.
+        private const int BUDGET_COLLAPSE_RATIO = 4;
+        private const int HEALTHY_ROOM_WINDOW_MS = 6;
 
         // Graceful Shutdown timeouts
         private const int SHUTDOWN_PHASE2_TIMEOUT_MS = 1000;
@@ -48,17 +56,35 @@ namespace xpTURN.Klotho.Network
 
         public CancellationToken Token => _cts.Token;
 
+        // Whether this loop owns the host process. A dedicated server (its own executable) owns the
+        // process: it may hook Console.CancelKeyPress / AppDomain.ProcessExit and force-exit via the
+        // GracefulShutdown hard-timeout watchdog. An EMBEDDED loop — run in-process on a background
+        // thread inside a client/host application (e.g. an in-process Single Player / listen server) —
+        // does NOT own the process: force-exiting or hooking process-level signals would tear down the
+        // host application. Defaults to true so existing dedicated-server callers are unchanged.
+        private readonly bool _ownsProcess;
+
+        /// <param name="ownsProcess">
+        /// <see langword="true"/> (default) for a dedicated server that owns its process: the loop
+        /// hooks Ctrl-C / process-exit and may force-exit if shutdown wedges. <br/>
+        /// <see langword="false"/> for a loop embedded in a host application. Two obligations come
+        /// with that: the host must call <see cref="Stop"/> itself, since neither signal is hooked —
+        /// exiting without it leaves rooms unshut — and a wedged shutdown is no longer cut loose, so
+        /// the thread running <see cref="Run"/> can block indefinitely rather than force-exiting.
+        /// </param>
         public ServerLoop(
             INetworkTransport transport,
             RoomManager roomManager,
             int tickIntervalMs,
-            IKLogger logger)
+            IKLogger logger,
+            bool ownsProcess = true)
         {
             _transport = transport ?? throw new ArgumentNullException(nameof(transport));
             _roomManager = roomManager ?? throw new ArgumentNullException(nameof(roomManager));
             _router = roomManager.Router;
             _tickIntervalMs = tickIntervalMs > 0 ? tickIntervalMs : 25;
             _logger = logger;
+            _ownsProcess = ownsProcess;
             _cts = new CancellationTokenSource();
         }
 
@@ -67,8 +93,13 @@ namespace xpTURN.Klotho.Network
         /// </summary>
         public void Run()
         {
-            Console.CancelKeyPress += OnCancelKeyPress;
-            AppDomain.CurrentDomain.ProcessExit += OnProcessExit;
+            // Only a process-owning (dedicated) server hooks process-level signals; an embedded loop
+            // must not intercept its host application's Ctrl-C / process-exit.
+            if (_ownsProcess)
+            {
+                Console.CancelKeyPress += OnCancelKeyPress;
+                AppDomain.CurrentDomain.ProcessExit += OnProcessExit;
+            }
 
             _stopwatch.Start();
             long lastUpdateTime = _stopwatch.ElapsedMilliseconds;
@@ -102,8 +133,11 @@ namespace xpTURN.Klotho.Network
             }
             finally
             {
-                Console.CancelKeyPress -= OnCancelKeyPress;
-                AppDomain.CurrentDomain.ProcessExit -= OnProcessExit;
+                if (_ownsProcess)
+                {
+                    Console.CancelKeyPress -= OnCancelKeyPress;
+                    AppDomain.CurrentDomain.ProcessExit -= OnProcessExit;
+                }
                 _stopwatch.Stop();
 
                 GracefulShutdown();
@@ -170,12 +204,13 @@ namespace xpTURN.Klotho.Network
                     }, room);
                 }
 
-                // Timeout barrier
+                // Timeout barrier. The return value is deliberately unused: attribution is per-room
+                // (Room.UpdateComplete), never per-cycle. Gating on "all completed" would make one
+                // room's outcome depend on every other room's.
                 int budgetMs = Math.Max(1, _tickIntervalMs - (int)pollElapsed - BUDGET_MARGIN_MS);
-                bool allCompleted = countdown.Wait(budgetMs);
+                countdown.Wait(budgetMs);
 
-                if (!allCompleted)
-                    HandleStragglers();
+                UpdateStragglerState(budgetMs);
 
                 // Single disposal path: always defer to RecoverStragglers (Wait(0)==true).
                 _pendingCountdowns.Add(countdown);
@@ -194,6 +229,12 @@ namespace xpTURN.Klotho.Network
         /// </summary>
         internal void RunCyclesForTest(int cycles, float elapsedSec)
         {
+            // Run() starts the stopwatch; this seam must too. Without it every ExecuteCycle reads
+            // pollElapsed == 0, so the stage-2 budget is always its nominal value and nothing that
+            // depends on a degraded budget (A-1) can be reached from a test at all.
+            if (!_stopwatch.IsRunning)
+                _stopwatch.Start();
+
             for (int i = 0; i < cycles; i++)
                 ExecuteCycle(elapsedSec);
         }
@@ -223,25 +264,78 @@ namespace xpTURN.Klotho.Network
         }
 
         /// <summary>
-        /// Marks rooms still running at the stage-2 timeout as stragglers. Uses per-room
-        /// UpdateComplete so rooms that finished within budget are not falsely marked (MT-2 fix).
+        /// Single per-cycle pass over the dispatched rooms. Marks the ones still running at the
+        /// stage-2 timeout as stragglers, attributing the straggle to the room only when the cycle
+        /// actually gave it a usable window. Uses per-room UpdateComplete so rooms that
+        /// finished within budget are not falsely marked.
+        /// <para>
+        /// No <c>!room.IsStraggler</c> guard: GetReadyRooms already filters on it, so every room here
+        /// has IsStraggler == false and this runs once per cycle. The old guard was always true.
+        /// </para>
         /// </summary>
-        private void HandleStragglers()
+        private void UpdateStragglerState(int budgetMs)
         {
+            bool countTowardOverload = !IsBudgetCollapsed(budgetMs);
+            int suppressed = 0;
+
             for (int i = 0; i < _readyRooms.Count; i++)
             {
                 var room = _readyRooms[i];
-                if (!room.UpdateComplete && !room.IsStraggler)
+                if (room.UpdateComplete)
                 {
-                    room.MarkStraggler();
-                    _logger?.KWarning(
-                        $"[ServerLoop] Room {room.RoomId} straggler (count={room.StragglerCount})");
+                    room.NoteCleanCycle();
+                    continue;
                 }
+
+                room.MarkStraggler(countTowardOverload);
+                if (countTowardOverload)
+                    _logger?.KWarning(
+                        $"[ServerLoop] Room {room.RoomId} straggler " +
+                        $"({room.StragglerCount}/{Room.StragglerWindowCycles} recent)");
+                else
+                    suppressed++;
             }
+
+            // One line per collapsed cycle rather than one per room: the cause belongs to the cycle,
+            // and a collapse marks every dispatched room at once.
+            if (suppressed > 0)
+                _logger?.KWarning(
+                    $"[ServerLoop] {suppressed} room(s) incomplete, not attributed — " +
+                    $"stage-2 budget collapsed to {budgetMs}ms (stage 1 overran)");
         }
 
         /// <summary>
-        /// Force-closes rooms whose cumulative straggler count exceeds the threshold.
+        /// Whether this cycle's barrier window was too degraded for an incomplete room to mean
+        /// anything about that room. Both conditions are required:
+        /// <list type="number">
+        /// <item>the window is far below what this tick interval nominally allows — something ate
+        /// stage 1 (room construction, GC pause, a poll storm);</item>
+        /// <item>the window is below what a healthy room needs to finish one Update.</item>
+        /// </list>
+        /// Either alone misfires. (1) alone still suppresses whenever the floor is simply normal for
+        /// a short tick interval; (2) alone suppresses permanently on any config whose *nominal*
+        /// budget is already under the floor (TickIntervalMs 5 → 3ms &lt; 6ms, with zero poll cost),
+        /// which would disable force-close outright. Together they degrade to a no-op on short tick
+        /// intervals — i.e. to the behaviour this replaced, never to something worse.
+        /// <para>
+        /// HEALTHY_ROOM_WINDOW_MS is a calibration, not a tuning knob: a measured Brawler
+        /// room at 0.60ms average / 1.94ms worst per tick with four rooms updating in parallel, and
+        /// 3 × that (MAX_TICKS_PER_UPDATE, the accumulator catch-up ceiling) is ~6ms. A game heavier
+        /// than Brawler under-suppresses, which is the safe direction. Re-measure it, don't guess it.
+        /// </para>
+        /// </summary>
+        private bool IsBudgetCollapsed(int budgetMs)
+        {
+            // Multiplicative on purpose: (_tickIntervalMs - BUDGET_MARGIN_MS) / RATIO truncates to 0
+            // below a 10ms tick interval, which hides the degeneration instead of showing it.
+            int nominalBudgetMs = _tickIntervalMs - BUDGET_MARGIN_MS;
+            return budgetMs * BUDGET_COLLAPSE_RATIO < nominalBudgetMs
+                && budgetMs < HEALTHY_ROOM_WINDOW_MS;
+        }
+
+        /// <summary>
+        /// Force-closes rooms that straggled too often over their recent window. Not a lifetime
+        /// total: a room that recovers is forgiven, a room that keeps missing is not.
         /// </summary>
         private void HandleOverloadedRooms()
         {
@@ -251,7 +345,8 @@ namespace xpTURN.Klotho.Network
                 if (room.StragglerCount >= STRAGGLER_OVERLOAD_THRESHOLD)
                 {
                     _logger?.KError(
-                        $"[ServerLoop] Room {room.RoomId} overloaded ({room.StragglerCount} cumulative straggles), force closing");
+                        $"[ServerLoop] Room {room.RoomId} overloaded ({room.StragglerCount} straggles " +
+                        $"in the last {Room.StragglerWindowCycles} dispatched cycles), force closing");
 
                     // Broadcast ServerShutdown (Reason=2: RoomOverloaded)
                     try
@@ -301,47 +396,89 @@ namespace xpTURN.Klotho.Network
         {
             _logger?.KInformation($"[ServerLoop] Graceful shutdown starting...");
 
-            // Hard timeout: force-exit if the overall shutdown exceeds SHUTDOWN_TIMEOUT_MS
-            var hardTimeout = new Thread(() =>
+            // Hard timeout: force-exit if the overall shutdown exceeds SHUTDOWN_TIMEOUT_MS.
+            //
+            // Only armed when this loop OWNS the process (a dedicated server): force-exiting a
+            // dedicated server whose shutdown wedged is correct. An EMBEDDED loop (run in-process
+            // inside a client/host app) must never call Environment.Exit — that would kill the whole
+            // host application on a normal session end (the in-process Single Player / listen-server
+            // back-out case). See the _ownsProcess field.
+            //
+            // The watchdog is also CANCELLABLE: when shutdown completes within the timeout it is
+            // signalled and exits without force-quitting. Previously it was fire-and-forget — it fired
+            // Environment.Exit even after a clean, fast shutdown (and, worse, its warning log was
+            // silently dropped if the owner had already disposed the logger by then).
+            //
+            // shutdownDone is deliberately NOT disposed. Disposing it while the watchdog is still
+            // inside Wait() throws ObjectDisposedException on that background thread, and an
+            // unobserved exception there takes the process down — a successful shutdown would end as
+            // a crash. Joining the watchdog first and then disposing would be correct (the join
+            // returns as soon as Set releases it), but it buys nothing for one object per shutdown.
+            // The hazard is a Dispose() added WITHOUT that join, which is what tidying up tends to
+            // produce; leave this alone.
+            ManualResetEventSlim shutdownDone = null;
+            Thread hardTimeout = null;
+            if (_ownsProcess)
             {
-                Thread.Sleep(SHUTDOWN_TIMEOUT_MS);
-                _logger?.KError($"[ServerLoop] Shutdown hard timeout ({SHUTDOWN_TIMEOUT_MS}ms), forcing exit");
-                Environment.Exit(1);
-            }) { IsBackground = true };
-            hardTimeout.Start();
-
-            // (1) Reject new connections
-            _router.StopAccepting();
-
-            // (2) Wait for stragglers to complete.
-            //     _pendingCountdowns may also hold already-complete cycles' countdowns; count only the
-            //     truly-outstanding ones (Wait(0)==false) for the log. Dispose only the ones that
-            //     complete within the timeout — a still-counting one may be Signaled by a late worker,
-            //     so disposing it would risk a disposed-Signal (ThreadPool unobserved exception).
-            int outstanding = 0;
-            for (int i = 0; i < _pendingCountdowns.Count; i++)
-                if (!_pendingCountdowns[i].Wait(0)) outstanding++;
-
-            if (outstanding > 0)
-                _logger?.KInformation(
-                    $"[ServerLoop] Waiting for {outstanding} straggler room(s) to complete...");
-
-            for (int i = 0; i < _pendingCountdowns.Count; i++)
-            {
-                var cd = _pendingCountdowns[i];
-                if (cd.Wait(SHUTDOWN_PHASE2_TIMEOUT_MS))
-                    cd.Dispose();
-                // else: leave undisposed — GC + hard-timeout (Environment.Exit) reclaims it.
+                shutdownDone = new ManualResetEventSlim(false);
+                hardTimeout = new Thread(() =>
+                {
+                    // Wait for either clean completion (signalled) or the timeout to elapse.
+                    if (shutdownDone.Wait(SHUTDOWN_TIMEOUT_MS))
+                        return; // clean shutdown beat the timeout — do not force-exit
+                    _logger?.KError($"[ServerLoop] Shutdown hard timeout ({SHUTDOWN_TIMEOUT_MS}ms), forcing exit");
+                    Environment.Exit(1);
+                }) { IsBackground = true };
+                hardTimeout.Start();
             }
-            _pendingCountdowns.Clear();
 
-            // (3) Broadcast ServerShutdown to all rooms
-            _roomManager.ShutdownAllRooms();
+            // The phases run under try/finally so the watchdog is released on EVERY exit, not just the
+            // clean one. Without it, a throw anywhere below leaves the watchdog armed: it force-exits
+            // SHUTDOWN_TIMEOUT_MS later and logs "hard timeout", which buries the exception that
+            // actually ended the shutdown behind a message about a timeout that never happened.
+            try
+            {
+                // (1) Reject new connections
+                _router.StopAccepting();
 
-            // (4) Flush sends + wait
-            _transport.FlushSendQueue();
-            Thread.Sleep(SHUTDOWN_FLUSH_WAIT_MS);
-            _transport.Disconnect();
+                // (2) Wait for stragglers to complete.
+                //     _pendingCountdowns may also hold already-complete cycles' countdowns; count only
+                //     the truly-outstanding ones (Wait(0)==false) for the log. Dispose only the ones
+                //     that complete within the timeout — a still-counting one may be Signaled by a late
+                //     worker, so disposing it would risk a disposed-Signal (ThreadPool unobserved
+                //     exception).
+                int outstanding = 0;
+                for (int i = 0; i < _pendingCountdowns.Count; i++)
+                    if (!_pendingCountdowns[i].Wait(0)) outstanding++;
+
+                if (outstanding > 0)
+                    _logger?.KInformation(
+                        $"[ServerLoop] Waiting for {outstanding} straggler room(s) to complete...");
+
+                for (int i = 0; i < _pendingCountdowns.Count; i++)
+                {
+                    var cd = _pendingCountdowns[i];
+                    if (cd.Wait(SHUTDOWN_PHASE2_TIMEOUT_MS))
+                        cd.Dispose();
+                    // else: leave undisposed — GC reclaims it (and, for a process-owning server, the
+                    // hard-timeout Environment.Exit if this shutdown ultimately wedges).
+                }
+                _pendingCountdowns.Clear();
+
+                // (3) Broadcast ServerShutdown to all rooms
+                _roomManager.ShutdownAllRooms();
+
+                // (4) Flush sends + wait
+                _transport.FlushSendQueue();
+                Thread.Sleep(SHUTDOWN_FLUSH_WAIT_MS);
+                _transport.Disconnect();
+            }
+            finally
+            {
+                // Release the hard-timeout watchdog so it exits without force-quitting the process
+                // (no-op when embedded: no watchdog was armed).
+                shutdownDone?.Set();
+            }
 
             _logger?.KInformation($"[ServerLoop] Graceful shutdown complete.");
         }

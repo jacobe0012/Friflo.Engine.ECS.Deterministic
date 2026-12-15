@@ -130,10 +130,10 @@ public static class Test_NetworkedDeterminism
             // its opponent therefore gets it wrong, and has to roll back when the real command
             // lands — which is the path worth testing. It stays a pure function of (playerId, tick),
             // so a re-simulation of the same tick still produces the same command.
-            sink.Send(new NudgeCommand {
-                dx = (tick * 7 + playerId * 13) % 5,
-                dy = (tick * 3 + playerId * 11) % 4,
-            });
+            var command = CommandPool.Get<NudgeCommand>();
+            command.dx = (tick * 7 + playerId * 13) % 5;
+            command.dy = (tick * 3 + playerId * 11) % 4;
+            sink.Send(command);
         }
 
         /// <inheritdoc />

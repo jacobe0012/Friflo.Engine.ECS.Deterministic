@@ -11,8 +11,13 @@ namespace xpTURN.Klotho.Core
     {
         // Late Join: catchup mode (guest side)
         private const int LATE_JOIN_CATCHUP_THRESHOLD_TICKS = 4;
+        // P2P: the catch-up also ends once the gap to the last confirmed tick has stayed above its smallest value for
+        // this many frames — the catch-up runs no faster than the host and would not end at the threshold.
+        private const int LATE_JOIN_CATCHUP_NO_PROGRESS_FRAMES = 3;
         private bool _isCatchingUp;
         private int _catchupLastConfirmedTick = -1;
+        private int _catchupSmallestGap;
+        private int _catchupFramesWithoutProgress;
         public event Action OnCatchupComplete;
 
         // SD-only: ratchet flag to delay firing OnLateJoinActivated until the warmup burst finishes right after catchup ends.
@@ -20,7 +25,7 @@ namespace xpTURN.Klotho.Core
         // Same pattern as _consumePendingDeltaTime.
         private bool _pendingLateJoinActivation;
 
-#if DEVELOPMENT_BUILD || UNITY_EDITOR
+#if DEBUG || UNITY_EDITOR
         // Diagnostic — catch-up duration measurement.
         private long _catchupStartWallMs;
         private int _catchupStartTick;
@@ -30,9 +35,12 @@ namespace xpTURN.Klotho.Core
         {
             _isCatchingUp = true;
             _catchupLastConfirmedTick = CurrentTick - 1;
+            _catchupSmallestGap = int.MaxValue;
+            _catchupFramesWithoutProgress = 0;
             _pendingLateJoinActivation = false; // reset for reconnect/consecutive Late Join
+            CloseFollowWindow();
 
-#if DEVELOPMENT_BUILD || UNITY_EDITOR
+#if DEBUG || UNITY_EDITOR
             _catchupStartWallMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
             _catchupStartTick = CurrentTick;
             _logger?.KInformation($"[KlothoEngine][LateJoin] Catchup START: tick={CurrentTick}, lastConfirmed={_catchupLastConfirmedTick}");
@@ -49,6 +57,7 @@ namespace xpTURN.Klotho.Core
 
         public void ConfirmCatchupTick(int tick)
         {
+            EndCatchupMatch();
             if (tick > _catchupLastConfirmedTick)
                 _catchupLastConfirmedTick = tick;
         }
@@ -92,15 +101,43 @@ namespace xpTURN.Klotho.Core
                 SaveSnapshot(CurrentTick);
 
             // CatchingUp -> Active transition condition
-            if (_catchupLastConfirmedTick - CurrentTick <= LATE_JOIN_CATCHUP_THRESHOLD_TICKS
+            int gap = _catchupLastConfirmedTick - CurrentTick;
+            bool noProgress = false;
+            if (_simConfig.Mode != NetworkMode.ServerDriven)
+            {
+                // P2P: the host keeps sending this peer's catch-up until this peer says it has ended, so a catch-up
+                // that cannot outrun the host ends here instead.
+                if (gap < _catchupSmallestGap)
+                {
+                    _catchupSmallestGap = gap;
+                    _catchupFramesWithoutProgress = 0;
+                }
+                else
+                {
+                    _catchupFramesWithoutProgress++;
+                }
+                noProgress = _catchupFramesWithoutProgress >= LATE_JOIN_CATCHUP_NO_PROGRESS_FRAMES;
+            }
+            if ((gap <= LATE_JOIN_CATCHUP_THRESHOLD_TICKS || noProgress)
                 && _catchupLastConfirmedTick >= 0)
             {
                 _isCatchingUp = false;
 
-#if DEVELOPMENT_BUILD || UNITY_EDITOR
+                // P2P: the ticks run here used confirmed inputs only, on top of the full state this peer started from,
+                // so this tick is as good a desync-recovery target as that state's — when this peer has one. It is
+                // also the first tick at which this peer holds its own command — a late joiner's own empty inputs
+                // start here — so a recovery rollback to an earlier tick at or after its join tick, or to any
+                // earlier tick when the simulation does not report participants and the joiner keeps itself in its
+                // roster, would wait for a command of its own that never comes.
+                if (_simConfig.Mode != NetworkMode.ServerDriven && _lastMatchedSyncTick > 0 && _lastMatchedSyncTick < CurrentTick)
+                    _lastMatchedSyncTick = CurrentTick;
+                if (_simConfig.Mode != NetworkMode.ServerDriven)
+                    _lateSystemCommandFloorTick = CurrentTick;
+
+#if DEBUG || UNITY_EDITOR
                 long catchupDurationMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - _catchupStartWallMs;
                 int ticksAdvanced = CurrentTick - _catchupStartTick;
-                _logger?.KInformation($"[KlothoEngine][LateJoin] Catchup COMPLETE: durationMs={catchupDurationMs}, ticksAdvanced={ticksAdvanced}, finalTick={CurrentTick}");
+                _logger?.KInformation($"[KlothoEngine][LateJoin] Catchup COMPLETE: durationMs={catchupDurationMs}, ticksAdvanced={ticksAdvanced}, finalTick={CurrentTick}, gap={gap}{(noProgress && gap > LATE_JOIN_CATCHUP_THRESHOLD_TICKS ? " (no progress)" : "")}");
 #endif
 
                 // SD mode: when catchup completes, reset the lead-tick control baseline and acquire warm-up lead
@@ -133,6 +170,10 @@ namespace xpTURN.Klotho.Core
             cmd.PlayerId = _networkService.LocalPlayerId;
             cmd.Tick = joinTick;
             cmd.JoinedPlayerId = playerId;
+            // Assigned unconditionally, null included: the pool hands back instances without clearing
+            // fields, so skipping this on a player with no entitlement would carry the PREVIOUS joiner's
+            // bytes into this join — and every node would seed that player's world from them.
+            cmd.Entitlement = GetPlayerEntitlement(playerId);
 
             if (_simConfig.Mode == NetworkMode.ServerDriven)
             {
@@ -159,13 +200,17 @@ namespace xpTURN.Klotho.Core
 
         private void HandlePlayerJoinedNotification(int joinedPlayerId)
         {
-            // Engine roster: idempotent add (semantics unchanged).
-            if (!_activePlayerIds.Contains(joinedPlayerId))
+            // Engine roster: idempotent add. Peer-to-peer: a player the session no longer lists left before its join
+            // tick and nobody sends its inputs, so it stays out, as a rollback leaves it out.
+            if (!_activePlayerIds.Contains(joinedPlayerId)
+                && (_simConfig.Mode == NetworkMode.ServerDriven || _networkService == null
+                    || IsListedPlayer(_networkService.Players, joinedPlayerId)))
                 _activePlayerIds.Add(joinedPlayerId);
 
             // Gate the deterministic slot CreateEntity on the FRAME, not _activePlayerIds.
-            // A late-join guest's _activePlayerIds already contains its own id (Initialize seeds it
-            // from the live roster), so the old `!_activePlayerIds.Contains` gate evaluated false on
+            // A late-join guest's _activePlayerIds can already contain its own id (Initialize seeds it
+            // from the live roster, and a simulation that does not report participants keeps it
+            // there), so the old `!_activePlayerIds.Contains` gate evaluated false on
             // the joiner and true on the peers — the joiner SKIPPED the slot CreateEntity while peers
             // created it, an off-by-one entity cursor → permanent hash desync. The frame is hash-locked
             // (the deterministic truth, identical on every node and under rollback re-sim): create the
@@ -189,7 +234,7 @@ namespace xpTURN.Klotho.Core
                 _simulationCallbacks?.OnPlayerJoinedWorld(this, frame, joinedPlayerId);
             }
 
-#if DEVELOPMENT_BUILD || UNITY_EDITOR
+#if DEBUG || UNITY_EDITOR
             var sb = new System.Text.StringBuilder();
             for (int i = 0; i < _activePlayerIds.Count; i++)
             {
@@ -240,6 +285,11 @@ namespace xpTURN.Klotho.Core
         /// <summary>
         /// Entry point for the cold-start Reconnect path. Same FullState injection mechanics as
         /// SeedLateJoinFullState — only the payload source differs.
+        /// Peer-to-peer, this peer then goes on after the newest tick at which the host holds its command, as after the
+        /// full state of a reconnect within the session (ResetInputsAfterFullState): the host keeps what the app sent
+        /// before it restarted, and an input that would aim at that tick or before goes to the tick after it.
+        /// A player that joined late holds its join tick (ReconnectPayload.JoinTick) as a late joiner does: it takes
+        /// none of its own commands before it, and neither requires nor predicts itself there.
         /// </summary>
         public void SeedReconnectFullState(ReconnectPayload payload)
         {
@@ -255,6 +305,14 @@ namespace xpTURN.Klotho.Core
             {
                 ApplyP2PLateJoinFullState(
                     payload.FullStateTick, payload.FullStateData, payload.FullStateHash);
+                int newestHeldTick = payload.FullStateNewestHeldTick;
+                if (newestHeldTick != int.MinValue)
+                {
+                    _lastSentCmdTick = newestHeldTick;
+                    _sentTickAtCorrectiveReset = newestHeldTick >= payload.FullStateTick ? newestHeldTick : -1;
+                }
+                if (payload.JoinTick != int.MinValue)
+                    _inputBuffer.SetJoinTick(LocalPlayerId, payload.JoinTick);
             }
         }
 
@@ -268,6 +326,8 @@ namespace xpTURN.Klotho.Core
             ApplyFullState(tick, stateData, stateHash, ApplyReason.LateJoin);
 
             _inputBuffer.Clear();
+            for (int i = 0; i < _pendingCommands.Count; i++)
+                CommandPool.Return(_pendingCommands[i]);
             _pendingCommands.Clear();
 
             _lastVerifiedTick = tick;
@@ -292,8 +352,10 @@ namespace xpTURN.Klotho.Core
             // they ran with _timeSyncEnabled false forever and never self-throttled, an
             // asymmetry vs start-join guests. Enable it
             // here, the P2P-only merge point of both seed paths. Ordering: after the state is
-            // seeded (EnableTimeSync clears _remoteTicks; _activePlayerIds was restored by
-            // ApplyFullState above, so the throttle has live inputs once catchup feeds them).
+            // seeded (EnableTimeSync clears _remoteTicks; _activePlayerIds holds live players — seeded by
+            // Initialize from the live player list and, when the simulation reports participants, rebuilt
+            // by ApplyFullState from the state's participants the session lists — so the throttle has
+            // live inputs once catchup feeds them).
             EnableTimeSync();
 
             _logger?.KInformation($"[KlothoEngine][P2P] Late Join FullState received, starting catchup: tick={tick}");

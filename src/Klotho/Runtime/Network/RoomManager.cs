@@ -118,6 +118,11 @@ namespace xpTURN.Klotho.Network
         private readonly Room[] _rooms;
         private int _activeRoomCount;
 
+        // One-shot latch for the shared-seed warning below. Plain field: rooms are created on a
+        // single thread (RoomRouter), same convention as _activeRoomCount. Room *updates* run on
+        // workers; creation does not.
+        private bool _sharedSeedWarned;
+
         // Drain metrics — indexed by (int)SessionPhase (size = SessionPhase enum value count + safety margin)
         private const int DRAIN_PHASE_BUCKETS = 8;
         private readonly long[] _drainTotals = new long[DRAIN_PHASE_BUCKETS];
@@ -239,6 +244,38 @@ namespace xpTURN.Klotho.Network
             var sessionConfig = _config.SessionConfigFactoryForMatch != null
                 ? _config.SessionConfigFactoryForMatch(matchCtx)
                 : _config.SessionConfigFactory();
+
+            // Two live rooms with the SAME pinned seed run the same match. Warn, don't refuse: pinning a
+            // seed is legitimate, and a single-room server never trips this — the test is a live
+            // co-tenant, not "the factory returned this before", so a room recreated after its
+            // match ended (the normal single-room cycle) stays silent.
+            //
+            // The test is the seed VALUE, not the instance. It used to be ReferenceEquals, which read the
+            // symptom off its commonest cause — WithSessionConfig(value) handing every room one object.
+            // But a per-match factory that clones a pinned config produces different instances carrying
+            // the same seed: identical matches, and the reference test would have gone quiet exactly when
+            // a server adopted the factory this warning recommends.
+            if (!_sharedSeedWarned && sessionConfig != null && sessionConfig.RandomSeed != 0)
+            {
+                for (int i = 0; i < _rooms.Length; i++)
+                {
+                    var other = _rooms[i];
+                    if (other == null || other.State == RoomState.Empty) continue;
+                    if (other.SessionConfig == null || other.SessionConfig.RandomSeed != sessionConfig.RandomSeed) continue;
+
+                    _sharedSeedWarned = true;
+                    _logger?.KWarning(
+                        $"[RoomManager] Room {roomId} runs with the same pinned RandomSeed ({sessionConfig.RandomSeed}) " +
+                        $"as live room {other.RoomId} — every such room plays the SAME match. Give each room its own " +
+                        $"seed from the per-match SessionConfig factory (WithSessionConfig(Func<MatchConfigContext, ...>)), " +
+                        $"or leave RandomSeed at 0 to have one drawn per match.");
+                    break;
+                }
+            }
+
+            // maxEntities / maxCount overrides / prune-set may differ per room: the simulation computes
+            // its own FrameLayout from them and touches no process-wide layout state, so rooms already
+            // ticking on workers are unaffected.
             var sim = new EcsSimulation(
                 maxEntities: simConfig.MaxEntities,
                 maxRollbackTicks: _config.SimulationMaxRollbackTicks,
@@ -310,7 +347,12 @@ namespace xpTURN.Klotho.Network
         /// Clears IsStraggler for straggler rooms whose ThreadPool Update has completed
         /// (UpdateComplete set by the worker). Invoked every cycle on the main thread of ServerLoop,
         /// before the Draining/Disposing transitions so a just-completed straggler can be processed
-        /// in the same cycle. StragglerCount is intentionally preserved (cumulative; see D-1).
+        /// in the same cycle. Touches IsStraggler only — the straggle history decays on a room's own
+        /// CLEAN cycle (Room.NoteCleanCycle), never on recovery. That distinction is the whole design:
+        /// recovery follows every straggle, so decaying here would return the count to 0 regardless of
+        /// how often the room actually misses, and force-close would never fire. This replaced a
+        /// cumulative policy, which never forgot an old straggle and so drifted toward closing a
+        /// room that had long since recovered.
         /// </summary>
         public void RecoverCompletedStragglers()
         {
@@ -348,6 +390,9 @@ namespace xpTURN.Klotho.Network
                 _router.UnregisterRoom(room.RoomId);
                 _router.RemoveRoomPeers(room.RoomId);
                 room.Dispose();
+                // Release the slot so the Room and its simulation heaps can be collected now rather than
+                // when the slot is next reused. Cleanup runs on the server loop thread only.
+                _rooms[i] = null;
                 _activeRoomCount--;
 
                 _logger?.KInformation($"[RoomManager] Room {room.RoomId} disposed (active={_activeRoomCount}, drain_phase={room.DrainPhase}, lifetime_ms={lifetimeMs})");
@@ -437,6 +482,7 @@ namespace xpTURN.Klotho.Network
                 _router.UnregisterRoom(room.RoomId);
                 _router.RemoveRoomPeers(room.RoomId);
                 room.State = RoomState.Empty;
+                _rooms[i] = null;
             }
 
             _activeRoomCount = 0;

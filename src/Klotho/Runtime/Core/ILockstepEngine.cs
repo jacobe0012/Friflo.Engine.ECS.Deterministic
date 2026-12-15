@@ -106,6 +106,8 @@ namespace xpTURN.Klotho.Core
         StateDivergence,
         /// <summary>Reconnect attempt exhausted retries or timed out.</summary>
         ReconnectFailed,
+        /// <summary>Setup validation: the authority's component-registry layout differs from this peer's.</summary>
+        LayoutMismatch,
     }
 
     /// <summary>
@@ -307,6 +309,11 @@ namespace xpTURN.Klotho.Core
         /// The framework takes ownership of each returned instance; the caller must not return it to
         /// the pool. The factory must return the same <see cref="ICommand.CommandTypeId"/> on every
         /// invocation — used to filter wire reject events.
+        /// </para>
+        /// <para>
+        /// In peer-to-peer play a reliable command (<c>IReliableCommand</c>) whose tick already holds
+        /// <c>KlothoNetworkService.MaxReliableCommandsPerTick</c> of the local player's reliable commands is placed
+        /// on the next tick, and each retry carries the sequence number of the first send.
         /// </para>
         /// </summary>
         IReliableCommandHandle IssueOnce(Func<ICommand> commandFactory, ReliabilityPolicy policy = null);

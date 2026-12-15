@@ -40,6 +40,7 @@ namespace xpTURN.Klotho.Network
 
         // Session
         private long _sessionMagic;
+        private long _reconnectToken;
         private SharedTimeClock _sharedClock;
         private int _roomId = -1;
         private SessionPhase _phase;
@@ -196,6 +197,7 @@ namespace xpTURN.Klotho.Network
                 RemoteAddress = _transport.RemoteAddress,
                 RemotePort = _transport.RemotePort,
                 SessionMagic = _sessionMagic,
+                ReconnectToken = _reconnectToken,
                 LocalPlayerId = _localPlayerId,
                 SavedAtUnixMs = System.DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
                 ReconnectTimeoutMs = _sessionConfig.ReconnectTimeoutMs,
@@ -226,6 +228,7 @@ namespace xpTURN.Klotho.Network
             // Apply handshake result directly
             _localPlayerId = result.LocalPlayerId;
             _sessionMagic = result.SessionMagic;
+            _reconnectToken = result.ReconnectToken;
             _roomId = roomId;
             _sharedClock = new SharedTimeClock(result.SharedEpoch, result.ClockOffset);
 
@@ -437,6 +440,7 @@ namespace xpTURN.Klotho.Network
             RaiseAllPlayersReadyIfChanged(prevAllReady);
             DrainUnackedInputs();
             _sessionMagic = 0;
+            _reconnectToken = 0;
             _gameStartTime = 0;
             _localPlayerId = 0;
             Phase = SessionPhase.Disconnected;
@@ -448,6 +452,10 @@ namespace xpTURN.Klotho.Network
             var msg = _playerReadyCache;
             msg.PlayerId = _localPlayerId;
             msg.IsReady = ready;
+            // Cached instance — every field must be re-stamped on each send or a stale value ships.
+            var engineForFp = _engine as KlothoEngine;
+            msg.LayoutFingerprint = engineForFp?.GetLocalLayoutFingerprint() ?? 0;
+            msg.EnvironmentFingerprint = engineForFp?.GetLocalEnvironmentFingerprint() ?? 0;
             SendToServer(msg, DeliveryMethod.Reliable);
             
             // Apply locally too — the server relays a ready change to other clients only (it excludes
@@ -554,6 +562,7 @@ namespace xpTURN.Klotho.Network
         // Reliable command submit — tick-less, reliably-ordered. No _unackedInputs queue: the transport
         // guarantees delivery, and the command tracker re-submits across a reconnect to cover in-flight
         // loss. The server assigns the execution tick on arrival (its reliable inbox in ServerInputCollector).
+        // Only an IReliableCommand is accepted: the server disconnects a client that submits any other kind.
         public void SendReliableCommand(ICommand command)
         {
             int cmdSize = command.GetSerializedSize();
@@ -859,6 +868,7 @@ namespace xpTURN.Klotho.Network
                 return;
 
             _localPlayerId = msg.PlayerId;
+            _reconnectToken = msg.ReconnectToken;
             _sharedClock = new SharedTimeClock(msg.SharedEpoch, msg.ClockOffset);
             ApplyOrPendExtraDelay(msg.RecommendedExtraDelay, ExtraDelaySource.Sync);
             Phase = SessionPhase.Synchronized;
@@ -879,6 +889,10 @@ namespace xpTURN.Klotho.Network
             // Apply server-authoritative SessionConfig fields in place. Engine and NetworkService
             // share the same SessionConfig reference, so mutating the instance propagates to both
             // readers automatically. Match-start one-shot; SessionConfig stays immutable afterward.
+            // RandomSeed IS written here, unlike the P2P host path which drops it: this config was
+            // built with the guest's zero (KlothoSession.Create), never authored, and the authority
+            // is a different class (ServerNetworkService) that keeps no write-back at all — so there
+            // is no authored value here to protect.
             if (_sessionConfig is SessionConfig cfg)
             {
                 cfg.RandomSeed = msg.RandomSeed;
@@ -947,6 +961,12 @@ namespace xpTURN.Klotho.Network
 
         private void HandlePlayerReadyMessage(PlayerReadyMessage msg)
         {
+            // Deliberately no fingerprint comparison here. The server relays other clients' ready
+            // verbatim, so this client holds THEIR fingerprints but never the server's (the server has no
+            // local player and sends no ready). Comparing client-to-client would either stay silent when
+            // both differ from the server but agree with each other, or make both sides report without
+            // anyone knowing which one matches the authority. The server is the judge; this client learns
+            // its own verdict from the reject reason, or later from the initial FullState comparison.
             var player = FindPlayerById(msg.PlayerId);
             if (player != null)
             {
@@ -980,6 +1000,7 @@ namespace xpTURN.Klotho.Network
         private void HandleLateJoinAccept(LateJoinAcceptMessage msg)
         {
             _localPlayerId = msg.PlayerId;
+            _reconnectToken = msg.ReconnectToken;
             _sharedClock = new SharedTimeClock(msg.SharedEpoch, msg.ClockOffset);
             _randomSeed = msg.RandomSeed;
 
@@ -1185,8 +1206,25 @@ namespace xpTURN.Klotho.Network
                 OnReconnected?.Invoke();
             }
 
-            (_engine as KlothoEngine)?.CheckStaticGeometryFingerprint(msg.StaticFingerprint);
             OnServerFullStateReceived?.Invoke(msg.Tick, msg.StateData, msg.StateHash);
+
+            // AFTER the apply, not before. The invoke above is a plain event, so it runs the whole
+            // apply synchronously — including the OnFullStateApplied hook that rebuilds peer-local
+            // derivatives (the navmesh) from the restored state. The sender's fingerprint was taken
+            // from ITS post-rebake state, so comparing before the apply pits this peer's pre-apply
+            // derivative against that and mismatches by construction on any state carrying runtime
+            // rebakes. That false positive is not free: the mismatch report is one-shot
+            // (_staticMismatchLogged re-arms only on a later MATCHING check), so it consumed the
+            // report a real divergence in the same window would have needed.
+            //
+            // Ordered this way the check also becomes the detector for a derivative rebuild that
+            // FAILED — the hook throwing leaves the navmesh behind the state it is now simulating,
+            // and this is what says so.
+            //
+            // Residual: an apply the engine skips (retreat guard) or drops leaves the state
+            // unchanged, so the comparison is against pre-apply derivatives just as it was before.
+            // Unchanged behaviour for that case, and it is the narrow one.
+            (_engine as KlothoEngine)?.CheckStaticGeometryFingerprint(msg.StaticFingerprint);
         }
 
         // ── Connection events ─────────────────────────────────────
@@ -1364,6 +1402,7 @@ namespace xpTURN.Klotho.Network
             var msg = new ReconnectRequestMessage
             {
                 SessionMagic = _sessionMagic,
+                ReconnectToken = _reconnectToken,
                 PlayerId = _localPlayerId,
                 DeviceId = GetDeviceId(),
             };

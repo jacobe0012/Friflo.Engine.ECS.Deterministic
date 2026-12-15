@@ -11,6 +11,14 @@ namespace xpTURN.Klotho.Core
         // ── Dependencies ──
 
         public IKLogger Logger { get; set; }
+
+        /// <summary>
+        /// Dev escape hatch: when true a Ready-path component-layout mismatch is logged but the peer is
+        /// not refused. Default false (refuse). Deliberately here and not in ISimulationConfig — a guest
+        /// runs the config it received over the wire, so a config-borne flag would always read its default
+        /// on the very peer that needs to turn the check off (an Editor session against a dedicated server).
+        /// </summary>
+        public bool AllowLayoutMismatch { get; set; }
         public ISimulationCallbacks SimulationCallbacks { get; set; }
         public IViewCallbacks ViewCallbacks { get; set; }
 
@@ -135,5 +143,11 @@ namespace xpTURN.Klotho.Core
         public string ReplaySavePath { get; set; } = null;
         /// <summary>Whether the replay save also dumps a JSON sidecar.</summary>
         public bool ReplayDumpJson { get; set; } = false;
+
+        /// <summary>
+        /// Whether the engine records a replay. Default true. Stamped by KlothoSessionFlow from
+        /// <c>KlothoFlowSetup.EnableReplayRecording</c>; per-peer and never on the wire.
+        /// </summary>
+        public bool EnableReplayRecording { get; set; } = true;
     }
 }

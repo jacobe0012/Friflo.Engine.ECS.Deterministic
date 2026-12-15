@@ -153,10 +153,10 @@ public static class Test_LateJoin
         /// <inheritdoc />
         public void OnPollInput(int playerId, int tick, IFrifloCommandSink sink)
         {
-            sink.Send(new NudgeCommand {
-                dx = (tick * 7 + playerId * 13) % 5,
-                dy = (tick * 3 + playerId * 11) % 4,
-            });
+            var command = CommandPool.Get<NudgeCommand>();
+            command.dx = (tick * 7 + playerId * 13) % 5;
+            command.dy = (tick * 3 + playerId * 11) % 4;
+            sink.Send(command);
         }
 
         /// <inheritdoc />

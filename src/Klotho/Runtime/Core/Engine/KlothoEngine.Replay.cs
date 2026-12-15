@@ -26,9 +26,52 @@ namespace xpTURN.Klotho.Core
         #region Replay Methods
 
         /// <summary>
+        /// How playback obtains tick 0.
+        /// </summary>
+        public enum ReplayInitialState
+        {
+            /// <summary>Restore the recorded snapshot. The default, and what a viewer wants.</summary>
+            RestoreSnapshot,
+
+            /// <summary>
+            /// Rebuild tick 0 from the recorded roster, seed and config instead of trusting the recorded
+            /// bytes, then report whether it matches the recorded hash. For a verifier: the snapshot in a
+            /// file is the client's own claim about where the match started, and re-simulating from it
+            /// proves nothing about that starting point. Requires game callbacks (OnInitializeWorld runs)
+            /// and a recorded roster; without a roster this falls back to RestoreSnapshot.
+            /// </summary>
+            Reconstruct,
+        }
+
+        /// <summary>Whether the last <see cref="StartReplay(IReplayData, ReplayInitialState)"/> actually
+        /// rebuilt tick 0 (false = the snapshot was restored, including the roster-less fallback).</summary>
+        public bool ReplayTick0Reconstructed { get; private set; }
+
+        /// <summary>Hash of the tick-0 state playback ended up with — compare against
+        /// <c>IReplayMetadata.InitialStateHash</c>. Meaningful in both modes.</summary>
+        public long ReplayTick0Hash { get; private set; }
+
+        /// <summary>
+        /// Hash of the state the simulation holds right now, folded exactly the way
+        /// <see cref="ReplayTick0Hash"/> is — so the two are comparable, and so a value taken after
+        /// playback covers every component the match result does not project.
+        ///
+        /// <para>Read it to compare two runs of the SAME file. It is a DIFFERENTIAL signal, not a claim
+        /// check: no end hash is recorded, so there is nothing in the file to check it against. What it
+        /// buys is the case the result comparison is blind to — a re-simulation that diverged mid-match
+        /// can still arrive at the same winner, and then a broken playback verifies green.</para>
+        /// </summary>
+        public long CurrentStateHash => _simulation?.GetStateHash() ?? 0;
+
+        /// <summary>
         /// Starts replay playback.
         /// </summary>
-        public void StartReplay(IReplayData replayData)
+        public void StartReplay(IReplayData replayData) => StartReplay(replayData, ReplayInitialState.RestoreSnapshot);
+
+        /// <summary>
+        /// Starts replay playback, choosing how tick 0 is obtained.
+        /// </summary>
+        public void StartReplay(IReplayData replayData, ReplayInitialState initialState)
         {
             if (replayData == null)
             {
@@ -48,12 +91,51 @@ namespace xpTURN.Klotho.Core
             // Initialize simulation with the replay seed
             _simulation.Initialize();
 
-            // Restore initial state snapshot - via RestoreFromFullState instead of OnInitializeWorld
-            var snapshot = replayData.Metadata.InitialStateSnapshot;
-            if (snapshot == null || snapshot.Length == 0)
-                throw new InvalidDataException(
-                    "[Replay] InitialStateSnapshot missing - corrupted file or snapshot was not injected during recording");
-            _simulation.RestoreFromFullState(snapshot);
+            // Per-player verified data the recording carried. Loaded before tick 0 either way: the rebuild
+            // reads it while seeding, and the restore path needs it from the first join tick onward.
+            LoadReplayEntitlements(replayData.Metadata);
+
+            // Tick 0: rebuild it, or restore what the recording carried.
+            var roster = replayData.Metadata.InitialRoster;
+            bool reconstruct = initialState == ReplayInitialState.Reconstruct && roster != null && roster.Count > 0;
+
+            if (initialState == ReplayInitialState.Reconstruct && !reconstruct)
+            {
+                // Not an error: a recording that did not build tick 0 carries no roster (an SD client's
+                // initial state came from the server). Falling back keeps playback working; the caller is
+                // told so it can say which of the two it got.
+                _logger?.KWarning(
+                    $"[KlothoEngine][Replay] Reconstruct requested but the file carries no initial roster - falling back to the recorded snapshot. This recording did not build its own tick 0.");
+            }
+
+            if (reconstruct)
+            {
+                // Same construction the live path runs, through the same method — participants in the
+                // recorded order, then seed, match-end, OnInitializeWorld, nav correction. Order is
+                // state-hash input, which is why this calls BuildInitialWorld rather than repeating it.
+                _activePlayerIds.Clear();
+                for (int i = 0; i < roster.Count; i++)
+                    _activePlayerIds.Add(roster[i]);
+
+                BuildInitialWorld();
+            }
+            else
+            {
+                var snapshot = replayData.Metadata.InitialStateSnapshot;
+                if (snapshot == null || snapshot.Length == 0)
+                    throw new InvalidDataException(
+                        "[Replay] InitialStateSnapshot missing - corrupted file or snapshot was not injected during recording");
+                _simulation.RestoreFromFullState(snapshot);
+            }
+
+            ReplayTick0Reconstructed = reconstruct;
+            ReplayTick0Hash = _simulation.GetStateHash();
+
+            // The only window this check has: the world is built (so the local nav source is wired
+            // and answers a real fingerprint), and nothing has been told the game started yet.
+            // Later is too late -- Play() and OnGameStart are a few lines down, and refusing after
+            // them leaves a half-started world behind.
+            RefuseReplayOnNavMismatch(replayData.Metadata);
 
             // Save initial snapshot
             SaveSnapshot(0);
@@ -70,7 +152,111 @@ namespace xpTURN.Klotho.Core
             _viewCallbacks?.OnGameStart(this);
             OnGameStart?.Invoke();
 
+            LogReplayReproductionContext(replayData.Metadata);
+
             _logger?.KInformation($"[KlothoEngine][Replay] started: {replayData.Metadata.TotalTicks} ticks, {replayData.Metadata.DurationMs}ms");
+        }
+
+        /// <summary>
+        /// Refuses a replay recorded against DIFFERENT navigation - a different stage, or a build
+        /// whose pathfinding plans other corridors (see
+        /// <see cref="Deterministic.Navigation.FPNavAgentSystem.NAV_BEHAVIOUR_REVISION"/>). Without
+        /// this the file loads and diverges mid-playback, and the format carries no per-tick hash
+        /// to say where.
+        ///
+        /// <para><b>0 on either side is not a mismatch</b>, matching the sentinel every other
+        /// fingerprint path uses. A local 0 is warned about rather than passed silently: on this
+        /// path it usually means the check could not run (no nav source registered), which is
+        /// otherwise indistinguishable from the gate not existing.</para>
+        ///
+        /// <para><b>Recordings that did not build their own tick 0 are warned, not refused.</b> The
+        /// anchor is the mesh AT THE SNAPSHOT INSTANT, and an SD client that received its initial
+        /// FullState mid-match anchored a REBAKED mesh; playback loads the base asset, so comparing
+        /// them would reject a perfectly good file. <c>InitialStateTick != 0</c> marks exactly that
+        /// case.</para>
+        ///
+        /// <para><b>This is attribution, not integrity.</b> The anchors are non-cryptographic folds
+        /// and nothing is signed, so a forged file rewrites them along with the payload. What the
+        /// refusal buys is dismissing an HONEST mismatch early instead of debugging a desync.</para>
+        /// </summary>
+        private void RefuseReplayOnNavMismatch(IReplayMetadata meta)
+        {
+            long recorded = meta.NavFingerprint;
+            if (recorded == 0)
+                return;
+
+            long local = GetFingerprintBreakdown().Nav;
+            if (local == 0)
+            {
+                _logger?.KWarning(
+                    $"[KlothoEngine][Replay] this recording carries a navigation fingerprint " +
+                    $"(0x{recorded:X16}) but this process reports none, so it was NOT checked. " +
+                    $"Register the navigation system before starting playback to get the check.");
+                return;
+            }
+
+            if (local == recorded)
+                return;
+
+            if (meta.InitialStateTick != 0)
+            {
+                _logger?.KWarning(
+                    $"[KlothoEngine][Replay] navigation fingerprint differs " +
+                    $"(recorded=0x{recorded:X16} local=0x{local:X16}) but this recording started " +
+                    $"mid-match (tick={meta.InitialStateTick}), so its anchor describes a rebaked " +
+                    $"mesh rather than the base asset. Not refused - the comparison does not apply.");
+                return;
+            }
+
+            throw new InvalidDataException(
+                $"[Replay] navigation fingerprint mismatch: recorded=0x{recorded:X16} " +
+                $"local=0x{local:X16}. Either this replay was recorded on a different stage, or on " +
+                $"a build whose navigation plans different corridors (NAV_BEHAVIOUR_REVISION). " +
+                $"Re-record it, or play it back with the build and content it was recorded against.");
+        }
+
+        /// <summary>
+        /// Reports what this replay was recorded against, so a divergence can be attributed rather than
+        /// merely observed. Warns when this playback's component layout is not the recorded one: the
+        /// playback config restores the recorded layout inputs, so a different layout fingerprint means
+        /// this build registers components differently, or the config passed in changed those inputs.
+        /// </summary>
+        private void LogReplayReproductionContext(IReplayMetadata meta)
+        {
+            if (_logger == null) return;
+
+            if (meta.InitialStateTick != 0)
+            {
+                _logger.KWarning(
+                    $"[KlothoEngine][Replay] InitialStateSnapshot was taken at tick={meta.InitialStateTick}, but playback " +
+                    $"starts its own clock at tick 0 while the restored frame carries the recorded tick. Command ticks and " +
+                    $"progress are relative to the recorded lineage, so seek/progress on this file read off by that offset. " +
+                    $"(Only SD clients that received their initial FullState mid-match produce this.)");
+            }
+
+            long localLayout = GetLocalLayoutFingerprint();
+            if (meta.LayoutFingerprint != 0 && localLayout != 0 && localLayout != meta.LayoutFingerprint)
+            {
+                _logger.KWarning(
+                    $"[KlothoEngine][Replay] layout fingerprint differs (recorded=0x{meta.LayoutFingerprint:X16} " +
+                    $"local=0x{localLayout:X16}). This playback's component layout is not the one the match ran " +
+                    $"with — this build registers components differently, or the config passed in changed the " +
+                    $"layout inputs — so the replay will not reproduce its recording.");
+            }
+
+            _logger.KInformation(
+                $"[KlothoEngine][Replay] recorded against: layout=0x{meta.LayoutFingerprint:X16} " +
+                $"colliders=0x{meta.StaticColliderFingerprint:X16} nav=0x{meta.NavFingerprint:X16} " +
+                $"game=0x{meta.GameFingerprint:X16} (0 = not provided); snapshotHash=0x{meta.InitialStateHash:X16} " +
+                $"tick={meta.InitialStateTick}; endReason={meta.EndReason}; " +
+                $"prunedTypes={meta.PrunedComponentTypeIds.Count} maxCountOverrides={meta.ComponentMaxCountTypeIds.Count}");
+
+            if (meta.EndReason == ReplayEndReason.Unspecified)
+            {
+                _logger.KWarning(
+                    $"[KlothoEngine][Replay] endReason is {ReplayEndReason.Unspecified} — whatever ended this recording " +
+                    $"did not stamp one. A short replay cannot be told apart from a truncated one here.");
+            }
         }
 
         /// <summary>
@@ -196,6 +382,37 @@ namespace xpTURN.Klotho.Core
         public void SaveReplayToFile(string filePath, bool dumpJson = false)
         {
             _replaySystem.SaveToFile(filePath, dumpJson);
+        }
+
+        /// <summary>
+        /// Slices the file's roster-parallel per-player record into the table
+        /// <see cref="GetPlayerEntitlement"/> falls back to when no network service can answer.
+        ///
+        /// <para>An empty record is normal — a match with no issuer really has none — so this simply leaves
+        /// the table empty rather than treating it as a fault. A length list that disagrees with the roster
+        /// never reaches here: the file layer refuses it as corruption.</para>
+        /// </summary>
+        private void LoadReplayEntitlements(IReplayMetadata meta)
+        {
+            _replayEntitlements = null;
+
+            var roster = meta.InitialRoster;
+            var lengths = meta.InitialEntitlementLengths;
+            if (roster == null || lengths == null || lengths.Count == 0) return;
+
+            var data = meta.InitialEntitlementData;
+            int offset = 0;
+            int count = System.Math.Min(lengths.Count, roster.Count);
+            for (int i = 0; i < count; i++)
+            {
+                int len = lengths[i];
+                if (len <= 0) continue;
+                if (data == null || offset + len > data.Length) break;
+                var bytes = new byte[len];
+                System.Buffer.BlockCopy(data, offset, bytes, 0, len);
+                SetReplayEntitlement(roster[i], bytes);
+                offset += len;
+            }
         }
 
         /// <summary>

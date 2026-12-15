@@ -136,10 +136,10 @@ public static class Test_Reconnect
         /// <inheritdoc />
         public void OnPollInput(int playerId, int tick, IFrifloCommandSink sink)
         {
-            sink.Send(new NudgeCommand {
-                dx = (tick * 7 + playerId * 13) % 5,
-                dy = (tick * 3 + playerId * 11) % 4,
-            });
+            var command = CommandPool.Get<NudgeCommand>();
+            command.dx = (tick * 7 + playerId * 13) % 5;
+            command.dy = (tick * 3 + playerId * 11) % 4;
+            sink.Send(command);
         }
 
         /// <inheritdoc />
@@ -282,6 +282,33 @@ public static class Test_Reconnect
             $"only {comparisons} verified ticks were compared - too few to conclude the returning client keeps pace");
         Assert.AreEqual(0, returned.ResyncCount, "the returning client desynced and was rebuilt from server state");
         Assert.AreEqual(0, match.Clients[0].ResyncCount, "the client that stayed was resynced by the other one's reconnect");
+    }
+
+    [Test]
+    public static void MissingReconnectToken_IsRefusedWithoutConsumingThePlayerSlot()
+    {
+        using var match = Match.Start();
+        int playerId = match.Clients[1].LocalPlayerId;
+        for (int frame = 0; frame < FramesBeforeDrop; frame++) {
+            match.Pump();
+        }
+
+        var saved = match.DropClient(1, playerId);
+        match.PumpUntil(
+            () => FindPlayer(match.Server, playerId).ConnectionState == PlayerConnectionState.Disconnected,
+            "the server never noticed the client had gone");
+
+        // Older credential stores omitted the per-player token. The other fields are still current.
+        long token = saved.ReconnectToken;
+        Assert.AreNotEqual(0L, token, "the handshake did not persist the server's reconnect token");
+        saved.ReconnectToken = 0;
+        Assert.IsNull(match.TryReconnect(saved, out var failure));
+        Assert.IsInstanceOf<ReconnectFailedException>(failure);
+        Assert.AreEqual(ReconnectRejectReason.InvalidPlayer, ((ReconnectFailedException)failure).Reason);
+        Assert.AreEqual(PlayerConnectionState.Disconnected, FindPlayer(match.Server, playerId).ConnectionState);
+
+        saved.ReconnectToken = token;
+        Assert.AreEqual(playerId, match.Reconnect(saved).LocalPlayerId);
     }
 
     /// <summary>

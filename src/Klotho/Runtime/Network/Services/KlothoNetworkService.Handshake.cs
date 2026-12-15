@@ -151,6 +151,7 @@ namespace xpTURN.Klotho.Network
             }
 
             LocalPlayerId = msg.PlayerId;
+            _reconnectToken = msg.ReconnectToken;
             _sharedClock = new SharedTimeClock(msg.SharedEpoch, msg.ClockOffset);
             _lateJoinState = LateJoinState.None;
             Phase = SessionPhase.Synchronized;
@@ -236,6 +237,7 @@ namespace xpTURN.Klotho.Network
                 SharedEpoch = _sharedClock.SharedEpoch,
                 ClockOffset = avgOffset,
                 RecommendedExtraDelay = 0,
+                ReconnectToken = IssueReconnectToken(newPlayerId),
             };
             // Attach the pre-game roster snapshot (including the just-added newPlayer) so the joining
             // guest builds its full player list immediately. KlothoConnection forwards these into
@@ -352,6 +354,7 @@ namespace xpTURN.Klotho.Network
             _pendingPeers.Remove(peerId);
             _peerConnectedAtMs.Remove(peerId);
             _lateJoinCatchups.Remove(peerId);
+            DropHeldReconnectRequest(peerId);
 
             // Rate-limit windows are keyed by peerId, and peerIds are recycled. Leaving an entry
             // behind hands the next peer to get this id the previous peer's window, so its FIRST
@@ -461,6 +464,12 @@ namespace xpTURN.Klotho.Network
             _peerDeviceIds.Remove(peerId);
             _peerClaimedDisplayNames.Remove(peerId);
             _peerTickets.Remove(peerId);
+            _forgedReadyWarnedPeers.Remove(peerId);
+            _futureCommandWarnedPeers.Remove(peerId);
+            _pastReliableWarnedPeers.Remove(peerId);
+            _maxCommandTickByPeer.Remove(peerId);
+            _inboundDropWarnedPeers.Remove(peerId);
+            _guardDisconnectedPeers.Remove(peerId);
             // Drop the departed peer's dynamic-delay state (aggregate hygiene).
             _reportedEffective.Remove(peerId);
             _peerTargetBaseline.Remove(peerId);

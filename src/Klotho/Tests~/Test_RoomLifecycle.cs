@@ -88,8 +88,12 @@ public static class Test_RoomLifecycle
         }
 
         /// <inheritdoc />
-        public void OnPollInput(int playerId, int tick, IFrifloCommandSink sink) =>
-            sink.Send(new NudgeCommand { dx = (tick + playerId) % 3 });
+        public void OnPollInput(int playerId, int tick, IFrifloCommandSink sink)
+        {
+            var command = CommandPool.Get<NudgeCommand>();
+            command.dx = (tick + playerId) % 3;
+            sink.Send(command);
+        }
 
         /// <inheritdoc />
         public void ApplyCommands(EntityStore store, List<ICommand> commands, int tick) { }

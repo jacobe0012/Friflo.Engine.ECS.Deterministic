@@ -1,6 +1,7 @@
 using System;
 using xpTURN.Klotho.Logging;
 using System.Buffers;
+using System.Collections.Generic;
 
 using xpTURN.Klotho.Input;
 using xpTURN.Klotho.Network;
@@ -65,20 +66,19 @@ namespace xpTURN.Klotho.Core
                 return;
             }
 
-            // Clear previous-frame deltas before any rollback this frame.
-            ClearErrorDeltas();
-
             _accumulator += deltaTime * 1000f;
 
             // Apply inputs confirmed by batch arrival first, and re-simulate via rollback if needed.
-            // Capture/Compute only on batch arrival — mirrors SD client's UpdateServerDrivenClient EC pair,
-            // but gated at the call site since spectator does not use _pendingVerifiedQueue.
+            // No error-correction pair here: a spectator has no LocalPlayerId, so every view is assigned
+            // the snapshot interpolation path, and that path deliberately skips the rollback delta —
+            // verified-frame interpolation already renders the authoritative state. Deltas computed here
+            // would have no consumer, which is why CapturePreRollbackTransforms now skips
+            // spectators outright rather than leaving the resync path to park deltas nobody drains.
+            // The per-frame clear runs in Update, ahead of this method's own early return.
             bool batchArrived = _spectatorLastConfirmedTick > _prevSpectatorLastConfirmedTick;
             if (batchArrived)
             {
-                CapturePreRollbackTransforms();
                 SpectatorHandleConfirmedInput();
-                ComputeErrorDeltas();
             }
 
             // If only the confirmed tick is behind without any prediction, run a catch-up loop regardless of accumulated time.
@@ -126,11 +126,13 @@ namespace xpTURN.Klotho.Core
                 return;
             }
 
-            int batchStart = _lastVerifiedTick - SPECTATOR_INPUT_INTERVAL + 1;
+            // The batch starts no earlier than the input buffer does: a corrective reset drops the inputs before its
+            // tick, and the first batch after it carries the ticks from there.
+            int batchStart = Math.Max(_lastVerifiedTick - SPECTATOR_INPUT_INTERVAL + 1, _inputBuffer.OldestTick);
             if (TrySerializeVerifiedInputRange(batchStart, _lastVerifiedTick, out byte[] buf, out int bytesWritten))
             {
                 _logger?.KTrace($"[KlothoEngine][Spectator] FireBatch OK: batchStart={batchStart}, batchEnd={_lastVerifiedTick}, bytes={bytesWritten}");
-                OnVerifiedInputBatchReady?.Invoke(batchStart, SPECTATOR_INPUT_INTERVAL, buf, bytesWritten);
+                OnVerifiedInputBatchReady?.Invoke(batchStart, _lastVerifiedTick - batchStart + 1, buf, bytesWritten);
                 _lastBatchedTick = _lastVerifiedTick;
                 ArrayPool<byte>.Shared.Return(buf);
             }
@@ -163,6 +165,7 @@ namespace xpTURN.Klotho.Core
             for (int tick = fromTick; tick <= toTick; tick++)
             {
                 var commands = _inputBuffer.GetCommandList(tick);
+                OrderSystemCommandsByPlayerAndSequence(commands);
                 writer.WriteInt32(commands.Count);
                 for (int i = 0; i < commands.Count; i++)
                     commands[i].Serialize(ref writer);
@@ -173,13 +176,66 @@ namespace xpTURN.Klotho.Core
             return true;
         }
 
+        // A peer that takes this batch keeps a player's reliable command only when its sequence number is above the
+        // last one it took from that player, so each tick's system commands are written by player and sequence
+        // number. The peer sorts them again for execution.
+        private static void OrderSystemCommandsByPlayerAndSequence(List<ICommand> commands)
+        {
+            int start = 0;
+            while (start < commands.Count && !(commands[start] is ISystemCommand))
+                start++;
+            for (int i = start + 1; i < commands.Count; i++)
+            {
+                var cmd = commands[i];
+                int j = i - 1;
+                while (j >= start && CompareByPlayerAndSequence(commands[j], cmd) > 0)
+                {
+                    commands[j + 1] = commands[j];
+                    j--;
+                }
+                commands[j + 1] = cmd;
+            }
+        }
+
+        private static int CompareByPlayerAndSequence(ICommand a, ICommand b)
+        {
+            int c = a.PlayerId.CompareTo(b.PlayerId);
+            if (c != 0) return c;
+            c = SequenceOrMin(a).CompareTo(SequenceOrMin(b));
+            if (c != 0) return c;
+            c = a.CommandTypeId.CompareTo(b.CommandTypeId);
+            if (c != 0) return c;
+            return ((ISystemCommand)a).OrderKey.CompareTo(((ISystemCommand)b).OrderKey);
+        }
+
+        private static int SequenceOrMin(ICommand cmd) => cmd is IReliableCommand rel ? rel.SequenceNumber : int.MinValue;
+
         public void ReceiveConfirmedCommand(ICommand command)
         {
             // Spectator: speculative-ahead does not use _pendingCommands (ResetToTick only Clears
             // it), so the prediction reconcile is neither needed nor correct — keep the bare add.
             if (_isSpectatorMode)
             {
+                // The host resends a range a rollback of its own covered, so a system command for a tick this
+                // spectator already confirmed comes again. The buffer drops a reliable command or a join it holds;
+                // any other system command is dropped here.
+                if (command is ISystemCommand && !(command is IReliableCommand) && !(command is PlayerJoinCommand)
+                    && command.Tick <= _spectatorLastConfirmedTick)
+                {
+                    CommandPool.Return(command);
+                    return;
+                }
+
+                // A system command stored for a tick this spectator already ran is re-run from that tick when the
+                // confirmed tick next rises, if a snapshot can restore that tick.
+                int spectatorSystemCommandsBefore = SystemCommandCountBefore(command);
+                int commandTick = command.Tick, commandPlayerId = command.PlayerId;
                 _inputBuffer.AddCommand(command);
+                if (spectatorSystemCommandsBefore >= 0 && commandTick < CurrentTick && commandTick >= _lateSystemCommandFloorTick
+                    && _inputBuffer.CountSystemCommands(commandTick, commandPlayerId) != spectatorSystemCommandsBefore
+                    && (_spectatorPredictionStartTick < 0 || commandTick < _spectatorPredictionStartTick)
+                    && SpectatorCanRollBackTo(commandTick))
+                    _spectatorPredictionStartTick = commandTick;
                 return;
             }
 
@@ -189,9 +245,96 @@ namespace xpTURN.Klotho.Core
             // (empty/repeat-last) was promoted frozen by TryAdvanceVerifiedChain -> per-peer desync.
             // resyncOnDeepRollback: a rollback target below the snapshot-ring window falls back to
             // FullStateResync; the command is seated first so resync's buffer Clear disposes it
-            // (no separate pool Return — it is buffer-owned once stored).
+            // (no separate pool Return — it is buffer-owned once stored). A command for a tick before its
+            // player's join tick is not taken, as on arrival.
+            if (IsBeforeJoinTick(command))
+            {
+                CommandPool.Return(command);
+                return;
+            }
+            // The host sends a command of its own to every connected peer as it issues it, and a peer being caught
+            // up gets it again in the host's batches. The buffer drops a second reliable command or join, but not
+            // another system command, so a copy that matches one this peer already holds for the tick is dropped
+            // here.
+            if (MatchesHeldCatchupCopy(command))
+            {
+                CommandPool.Return(command);
+                return;
+            }
+            int systemCommandsBefore = SystemCommandCountBefore(command);
             var storeResult = _inputBuffer.AddCommandChecked(command);
+            RollBackForLateSystemCommand(command, systemCommandsBefore, resyncOnDeepRollback: true);
             ReconcileConfirmedAgainstPrediction(command, storeResult, resyncOnDeepRollback: true);
+        }
+
+        // The catchup copies of a tick's host system commands that are neither reliable nor a join are matched,
+        // one to one, against those this peer held for the tick when the first such copy of the tick arrived: the
+        // peer then holds as many of each as the host held, the host's own repeats included. ConfirmCatchupTick ends
+        // the match at the end of each tick of a batch, so a tick that a later batch carries again is matched anew.
+        private bool _catchupMatchOpen;
+        private int _catchupMatchTick;
+        private readonly List<ICommand> _catchupMatchHeld = new List<ICommand>();
+        private readonly List<bool> _catchupMatchTaken = new List<bool>();
+
+        private static bool IsUndeduplicatedSystemCommand(ICommand command)
+            => command is ISystemCommand && !(command is IReliableCommand) && !(command is PlayerJoinCommand);
+
+        private bool MatchesHeldCatchupCopy(ICommand command)
+        {
+            if (!IsUndeduplicatedSystemCommand(command))
+                return false;
+
+            int tick = command.Tick;
+            var held = _inputBuffer.SystemCommandsAt(tick);
+            if (!_catchupMatchOpen || _catchupMatchTick != tick)
+            {
+                EndCatchupMatch();
+                _catchupMatchOpen = true;
+                _catchupMatchTick = tick;
+                if (held != null)
+                {
+                    for (int i = 0; i < held.Count; i++)
+                    {
+                        if (IsUndeduplicatedSystemCommand(held[i]))
+                        {
+                            _catchupMatchHeld.Add(held[i]);
+                            _catchupMatchTaken.Add(false);
+                        }
+                    }
+                }
+            }
+
+            for (int i = 0; i < _catchupMatchHeld.Count; i++)
+            {
+                // A rollback or a resync between two copies may have dropped a held command from the buffer.
+                if (_catchupMatchTaken[i] || !IsHeld(held, _catchupMatchHeld[i]))
+                    continue;
+                if (CommandDataEquals(_catchupMatchHeld[i], command))
+                {
+                    _catchupMatchTaken[i] = true;
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static bool IsHeld(List<ICommand> held, ICommand command)
+        {
+            if (held == null)
+                return false;
+            for (int i = 0; i < held.Count; i++)
+            {
+                if (ReferenceEquals(held[i], command))
+                    return true;
+            }
+            return false;
+        }
+
+        private void EndCatchupMatch()
+        {
+            _catchupMatchOpen = false;
+            _catchupMatchHeld.Clear();
+            _catchupMatchTaken.Clear();
         }
 
         public void ResetToTick(int tick)
@@ -206,8 +349,11 @@ namespace xpTURN.Klotho.Core
             _spectatorLastConfirmedTick = tick - 1;
             _spectatorPredictionStartTick = -1;
             _prevSpectatorLastConfirmedTick = tick - 1;
+            _lateSystemCommandFloorTick = tick;
             _accumulator = 0;
             _inputBuffer.Clear();
+            for (int i = 0; i < _pendingCommands.Count; i++)
+                CommandPool.Return(_pendingCommands[i]);
             _pendingCommands.Clear();
             if (_simulation is xpTURN.Klotho.ECS.EcsSimulation ecsSim)
                 ecsSim.ClearSnapshots();
@@ -271,6 +417,9 @@ namespace xpTURN.Klotho.Core
 
             _eventCollector.BeginTick(CurrentTick);
             _simulation.Tick(_tickCommandsCache);
+            // Every command of a predicted tick is a prediction, and nothing reads them after the tick.
+            for (int i = 0; i < _tickCommandsCache.Count; i++)
+                CommandPool.Return(_tickCommandsCache[i]);
 
             _eventBuffer.ClearTick(CurrentTick);
             for (int ei = 0; ei < _eventCollector.Count; ei++)
@@ -285,6 +434,10 @@ namespace xpTURN.Klotho.Core
             DispatchTickEvents(executedTick, FrameState.Predicted);
             _logger?.KDebug($"[Spectator] PredictedTick: executedTick={executedTick}, frame.Tick after={_simulation.CurrentTick}");
         }
+
+        // Whether SpectatorHandleConfirmedInput can roll back to the tick.
+        private bool SpectatorCanRollBackTo(int tick)
+            => _simulation is xpTURN.Klotho.ECS.EcsSimulation ecsSim ? ecsSim.HasSnapshot(tick) : _simulation.GetNearestRollbackTick(tick) >= 0;
 
         private void SpectatorHandleConfirmedInput()
         {

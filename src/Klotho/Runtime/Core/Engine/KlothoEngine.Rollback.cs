@@ -113,6 +113,13 @@ namespace xpTURN.Klotho.Core
         }
 
         /// <summary>
+        /// Flushes a pending rollback outside the frame, before the network service serves a full state. At the frame end
+        /// the rollback is already flushed and this does nothing; a caller that runs the service without the engine
+        /// (a test harness pump) gets the state the rollback gives.
+        /// </summary>
+        internal void FlushPendingRollbackBeforeFullState() => FlushPendingRollback();
+
+        /// <summary>
         /// Flushes pending rollback requests (called at frame end).
         /// </summary>
         private void FlushPendingRollback()
@@ -154,6 +161,18 @@ namespace xpTURN.Klotho.Core
             if (engineSnapshot.ActivePlayerIds != null)
                 _activePlayerIds.AddRange(engineSnapshot.ActivePlayerIds);
 
+            // Peer-to-peer: a player that has left since the snapshot stays out. A leave is not tied to a tick, and
+            // the network service no longer lists the player.
+            if (_simConfig.Mode != NetworkMode.ServerDriven && _networkService != null)
+            {
+                var players = _networkService.Players;
+                for (int i = _activePlayerIds.Count - 1; i >= 0; i--)
+                {
+                    if (!IsListedPlayer(players, _activePlayerIds[i]))
+                        _activePlayerIds.RemoveAt(i);
+                }
+            }
+
             // Clamp the verified chain to before the rollback point.
             // Rewind, NOT a promotion — does not call RecordVerifiedTick. The subsequent
             // chain re-advance (TryAdvanceVerifiedChain) re-records the re-simulated (corrected) set.
@@ -161,8 +180,21 @@ namespace xpTURN.Klotho.Core
                 _lastVerifiedTick = resolvedTick - 1;
             _lastBatchedTick = Math.Min(_lastBatchedTick, resolvedTick - 1);
 
-            // Clear pending predictions (actual commands in InputBuffer are preserved during rollback).
-            _pendingCommands.Clear();
+            // Pending predictions keep only the band between the verified tick and the rollback tick: the state below
+            // the rollback tick stays, so its predictions stay for the late real commands to be reconciled against.
+            // The re-simulation predicts its own ticks again, and a verified tick has nothing left to reconcile
+            // (actual commands in InputBuffer are preserved during rollback). The predictions dropped go back to
+            // the pool.
+            int keptPredictions = 0;
+            for (int i = 0; i < _pendingCommands.Count; i++)
+            {
+                var pending = _pendingCommands[i];
+                if (pending.Tick > _lastVerifiedTick && pending.Tick < resolvedTick)
+                    _pendingCommands[keptPredictions++] = pending;
+                else
+                    CommandPool.Return(pending);
+            }
+            _pendingCommands.RemoveRange(keptPredictions, _pendingCommands.Count - keptPredictions);
 
             // Invalidate local sync hashes in the rolled-back range — re-simulation may change
             // them when inputs changed (e.g. presumed-drop empty fills replaced by late real
@@ -196,7 +228,7 @@ namespace xpTURN.Klotho.Core
             Stage = SimulationStage.Resimulate;
             try
             {
-#if DEBUG || DEVELOPMENT_BUILD
+#if DEBUG
                 _inputBuffer.SetResimulating(true);
 #endif
                 int resimTick = resolvedTick;
@@ -210,9 +242,10 @@ namespace xpTURN.Klotho.Core
                     for (int i = 0; i < received.Count; i++)
                         _tickCommandsCache.Add(received[i]);
 
-                    for (int pi = 0; pi < _activePlayerIds.Count; pi++)
+                    var roster = RosterAt(resimTick);
+                    for (int pi = 0; pi < roster.Count; pi++)
                     {
-                        int playerId = _activePlayerIds[pi];
+                        int playerId = roster[pi];
                         if (!_inputBuffer.HasCommandForTick(resimTick, playerId))
                         {
                             // Empty-predict confirmed-disconnected peers so the resim does
@@ -225,7 +258,7 @@ namespace xpTURN.Klotho.Core
                     }
 
                     _eventCollector.BeginTick(resimTick);
-                    _tickCommandsCache.Sort(s_commandComparer);
+                    CommandSort.Sort(_tickCommandsCache, s_commandComparer);
                     _simulation.Tick(_tickCommandsCache);
                     for (int ei = 0; ei < _eventCollector.Count; ei++)
                         _eventBuffer.AddEvent(resimTick, _eventCollector.Collected[ei]);
@@ -250,7 +283,7 @@ namespace xpTURN.Klotho.Core
                     resimTick++;
                 }
 
-#if DEBUG || DEVELOPMENT_BUILD
+#if DEBUG
                 _inputBuffer.SetResimulating(false);
 #endif
 

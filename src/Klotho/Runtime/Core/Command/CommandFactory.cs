@@ -80,7 +80,16 @@ namespace xpTURN.Klotho.Core
             }
 
             ICommand command = CreateCommand(commandType);
-            command.Deserialize(ref reader);
+            try
+            {
+                command.Deserialize(ref reader);
+            }
+            catch
+            {
+                // A malformed payload leaves a half-filled pooled instance — hand it back before rethrowing.
+                CommandPool.Return(command);
+                throw;
+            }
             return command;
         }
 
@@ -134,11 +143,22 @@ namespace xpTURN.Klotho.Core
             var reader = new SpanReader(data);
             int count = reader.ReadInt32();
 
-            for (int i = 0; i < count; i++)
+            try
             {
-                ICommand cmd = DeserializeCommand(ref reader);
-                if (cmd != null)
-                    _deserializeListCache.Add(cmd);
+                for (int i = 0; i < count; i++)
+                {
+                    ICommand cmd = DeserializeCommand(ref reader);
+                    if (cmd != null)
+                        _deserializeListCache.Add(cmd);
+                }
+            }
+            catch
+            {
+                // An array that fails part-way hands back the commands it already decoded before rethrowing.
+                for (int i = 0; i < _deserializeListCache.Count; i++)
+                    CommandPool.Return(_deserializeListCache[i]);
+                _deserializeListCache.Clear();
+                throw;
             }
 
             return _deserializeListCache;
@@ -163,6 +183,38 @@ namespace xpTURN.Klotho.Core
             var empty = (EmptyCommand)cmd;
             empty.PlayerId = playerId;
             empty.Tick = tick;
+        }
+    }
+
+    public static class CommandFactoryExtensions
+    {
+        /// <summary>
+        /// Decodes a raw command without throwing. False: the payload is malformed (the decode threw).
+        /// True with a null command: the command type is unknown (DeserializeCommandRaw's null).
+        /// </summary>
+        public static bool TryDeserializeCommandRaw(this ICommandFactory factory, ref SpanReader reader, out ICommand command)
+            => TryDeserializeCommandRaw(factory, ref reader, out command, out _);
+
+        /// <summary>
+        /// Same as the three-argument form, and also hands back what the decode threw (null when it did not),
+        /// so a caller can tell a malformed payload from a local fault in its log.
+        /// </summary>
+        public static bool TryDeserializeCommandRaw(this ICommandFactory factory, ref SpanReader reader, out ICommand command, out Exception error)
+        {
+            // Outside the try: a missing factory is a setup bug, not a malformed peer payload.
+            if (factory == null) throw new ArgumentNullException(nameof(factory));
+            try
+            {
+                command = factory.DeserializeCommandRaw(ref reader);
+                error = null;
+                return true;
+            }
+            catch (Exception e)
+            {
+                command = null;
+                error = e;
+                return false;
+            }
         }
     }
 }

@@ -133,10 +133,10 @@ public static class Test_LossyNetwork
             // A pure function of (playerId, tick), so re-simulating a tick reproduces its command,
             // and deliberately not a pattern the "repeat the last continuous input" predictor can
             // guess - a client predicting its opponent has to be wrong sometimes.
-            sink.Send(new NudgeCommand {
-                dx = (tick * 7 + playerId * 13) % 5,
-                dy = (tick * 3 + playerId * 11) % 4,
-            });
+            var command = CommandPool.Get<NudgeCommand>();
+            command.dx = (tick * 7 + playerId * 13) % 5;
+            command.dy = (tick * 3 + playerId * 11) % 4;
+            sink.Send(command);
         }
 
         /// <inheritdoc />

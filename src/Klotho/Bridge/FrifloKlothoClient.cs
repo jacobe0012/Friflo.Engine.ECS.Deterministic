@@ -431,7 +431,8 @@ public sealed class FrifloKlothoClient : IDisposable
 
     /// <summary>
     /// Supply somewhere to persist what a later reconnect needs: the server's address, the session
-    /// magic, and this client's player id.
+    /// magic, this client's player id and its per-player <c>ReconnectToken</c>. Persist the
+    /// complete credentials. Older records without the token can no longer reclaim a slot.
     /// </summary>
     /// <param name="store">The persistence backend. Nothing is saved without one.</param>
     /// <param name="appVersion">

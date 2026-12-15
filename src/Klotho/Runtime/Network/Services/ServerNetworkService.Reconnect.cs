@@ -25,6 +25,15 @@ namespace xpTURN.Klotho.Network
                 return;
             }
 
+            // 1.5. Validate the player's reconnect token, before any player state: a request without it gets the
+            // same answer whatever the named slot's state, and changes nothing.
+            if (!_reconnectTokens.TryGetValue(msg.PlayerId, out long expectedToken) || msg.ReconnectToken != expectedToken)
+            {
+                _logger?.KWarning($"[ServerNetworkService] Reconnect rejected: token mismatch (peerId={peerId}, playerId={msg.PlayerId})");
+                SendReconnectReject(peerId, 2);
+                return;
+            }
+
             // 2. Validate PlayerId
             var info = FindDisconnectedInfo(msg.PlayerId);
             if (info == null)
@@ -37,8 +46,6 @@ namespace xpTURN.Klotho.Network
             long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
             if (now - info.DisconnectTimeMs > _sessionConfig.ReconnectTimeoutMs)
             {
-                info.Reset();
-                _disconnectedPlayerCount--;
                 SendReconnectReject(peerId, 3);
                 return;
             }
@@ -161,7 +168,7 @@ namespace xpTURN.Klotho.Network
             if (_disconnectedPlayerPool == null) return null;
             for (int i = 0; i < _disconnectedPlayerPool.Length; i++)
             {
-                if (_disconnectedPlayerPool[i].PlayerId == playerId)
+                if (_disconnectedPlayerPool[i].IsActive && _disconnectedPlayerPool[i].PlayerId == playerId)
                     return _disconnectedPlayerPool[i];
             }
             return null;

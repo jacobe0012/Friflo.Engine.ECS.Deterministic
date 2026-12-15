@@ -15,11 +15,13 @@ namespace xpTURN.Klotho.Core
 
         public int LastVerifiedTick => _lastVerifiedTick;
 
-#if DEVELOPMENT_BUILD || UNITY_EDITOR
+#if DEBUG || UNITY_EDITOR
         // Diagnostic — throttled break-cause log for chain advance stall.
         private long _lastChainBreakLogMs;
-        // Throttle by missing-player slots: the frontier can advance every tick while the same
-        // peer stays delayed, so keying on the stalled tick does not suppress that common burst.
+        // Bitmask of which active-player slots were missing at the last logged break, and how many breaks
+        // have been swallowed since. The mask is what makes the throttle work on the common case: the
+        // frontier normally advances one tick per tick, so keying the throttle on the tick alone never
+        // suppressed anything.
         private ulong _lastChainBreakMissingMask;
         private int _chainBreakSuppressed;
         private int _chainBreakSuppressedFromTick = -1;
@@ -67,10 +69,12 @@ namespace xpTURN.Klotho.Core
             int tick = _lastVerifiedTick + 1;
             while (tick < CurrentTick)
             {
-                if (!_inputBuffer.HasAllCommands(tick, _activePlayerIds))
+                // The current roster may hold a late joiner past a rollback below its join tick; it is not
+                // required before that tick (HasAllJoinedCommands).
+                if (!_inputBuffer.HasAllJoinedCommands(tick, _activePlayerIds))
                 {
                     OnChainAdvanceBreak?.Invoke();
-#if DEVELOPMENT_BUILD || UNITY_EDITOR
+#if DEBUG || UNITY_EDITOR
                     LogChainAdvanceBreak(tick);
 #endif
                     break;
@@ -97,24 +101,37 @@ namespace xpTURN.Klotho.Core
             }
         }
 
-#if DEVELOPMENT_BUILD || UNITY_EDITOR
+#if DEBUG || UNITY_EDITOR
         private void LogChainAdvanceBreak(int tick)
         {
-            // Compute the cause before allocating a log message. The mask is only a throttle key;
-            // beyond 64 slots it may merge causes, but every player still affects severity and text.
+            // Which active-player slots are missing a command at the stalled tick, and is any of them a
+            // player we have NOT been told disconnected. If every missing player is a confirmed-
+            // disconnected peer (_disconnectedPlayerIds — populated on guests via the player state
+            // notification), this stall is the expected "host proactive-fill is ~1 tick behind" condition
+            // during a disconnect window and belongs at Debug. Any non-disconnected missing player = a real
+            // stall → Warning.
+            //
+            // Computed before the throttle decision and without allocating: the mask is the throttle's key,
+            // and the string is only built if we are actually going to log.
+            // The mask only has to be a throttle key, so capping it at 64 slots is harmless — it can merge
+            // two different causes into one key past that point and print one line late. The severity
+            // decision is not capped: every player is examined for anyMissingNotDisconnected.
             ulong missingMask = 0;
             bool anyMissingNotDisconnected = false;
             for (int pi = 0; pi < _activePlayerIds.Count; pi++)
             {
                 int pid = _activePlayerIds[pi];
-                if (_inputBuffer.HasCommandForTick(tick, pid)) continue;
+                if (_inputBuffer.HasCommandForTick(tick, pid) || tick < _inputBuffer.JoinTickOf(pid)) continue;
                 if (pi < 64) missingMask |= 1UL << pi;
                 if (!_disconnectedPlayerIds.Contains(pid))
                     anyMissingNotDisconnected = true;
             }
 
-            // A changed missing set is reported immediately; the same cause is capped at one line
-            // per second even when newly arrived input keeps moving the stalled frontier forward.
+            // Throttle: at most one line per second WHILE THE CAUSE IS UNCHANGED, plus an immediate line
+            // whenever the missing set changes. The old form also required `tick == _lastLoggedTick`, which
+            // made it vacuous for the dominant case — an input arriving one tick late advances the stalled
+            // tick every tick, so the guard never held and every tick produced a WARN. A 2s
+            // dynamic-delay warmup at 25ms therefore printed ~80 lines.
             long nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
             bool causeChanged = missingMask != _lastChainBreakMissingMask;
             if (!causeChanged && nowMs - _lastChainBreakLogMs < 1000)
@@ -125,6 +142,8 @@ namespace xpTURN.Klotho.Core
             _lastChainBreakLogMs = nowMs;
             _lastChainBreakMissingMask = missingMask;
 
+            // Asks the buffer again rather than reading the mask, so the line stays exact past 64 players.
+            // Only reached on the logging path, which the throttle now makes rare.
             var sb = new System.Text.StringBuilder();
             sb.Append("present=[");
             for (int pi = 0; pi < _activePlayerIds.Count; pi++)
@@ -134,6 +153,9 @@ namespace xpTURN.Klotho.Core
                 sb.Append(pid).Append(_inputBuffer.HasCommandForTick(tick, pid) ? '✓' : '✗');
             }
             sb.Append(']');
+
+            // Never drop the burst size — that is the number the reader needs to tell "one late packet" from
+            // "the chain has been broken for two seconds".
             if (_chainBreakSuppressed > 0)
             {
                 sb.Append(" (+").Append(_chainBreakSuppressed).Append(" suppressed since tick=")

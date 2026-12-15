@@ -70,11 +70,21 @@ namespace xpTURN.Klotho.Input
         // advance). Cleared by ClearBefore for collected ticks.
         private readonly HashSet<long> _sealedTickPlayer = new HashSet<long>();
 
+        // Late joiner -> the tick of its PlayerJoinCommand, written when that command is stored, or by SetJoinTick in a
+        // late joiner's app restarted to reconnect. The player is in the roster from that tick on: at an
+        // earlier tick the verified chain does not wait for it, the peer-to-peer engine takes none of its commands and
+        // neither requires nor predicts it, and the peer-to-peer host's quorum-miss watchdog and its fills from the
+        // verified frontier pass it by. Kept through Clear — the join is a fact of the match, not of the buffered
+        // commands, and a peer whose full state clears the buffer gets a pending join again from the host — and dropped
+        // by ClearJoinTicks when the engine stops. A player that joined at the start or reconnected has no entry: it is
+        // in the roster at every tick.
+        private readonly Dictionary<int, int> _joinTickByPlayer = new Dictionary<int, int>();
+
         private IKLogger _logger;
 
         public void SetLogger(IKLogger logger) => _logger = logger;
 
-#if DEBUG || DEVELOPMENT_BUILD
+#if DEBUG
         private bool _resimulating;
 
         internal void SetResimulating(bool value) => _resimulating = value;
@@ -118,7 +128,7 @@ namespace xpTURN.Klotho.Input
             if (command == null)
                 return CommandStoreResult.DroppedNull;
 
-#if DEBUG || DEVELOPMENT_BUILD
+#if DEBUG
             if (_resimulating)
             {
                 _logger?.KError($"[InputBuffer] AddCommand called during re-simulation: tick={command.Tick}, playerId={command.PlayerId}, type={command.GetType().Name}. Predicted commands must go into _tickCommandsCache/_pendingCommands only.");
@@ -144,7 +154,7 @@ namespace xpTURN.Klotho.Input
             long sealKey = ((long)tick << 32) | (uint)playerId;
             if (_sealedTickPlayer.Contains(sealKey))
             {
-#if DEBUG || DEVELOPMENT_BUILD
+#if DEBUG
                 // The arrival must not be the stored placeholder itself — a caller returning
                 // DroppedSealed rejects to the pool would hand back a buffer-owned instance.
                 // ClearAfter removes commands but keeps seals, so an empty slot is legitimate;
@@ -252,10 +262,73 @@ namespace xpTURN.Klotho.Input
                 list = new List<ICommand>();
                 _systemCommands[tick] = list;
             }
+            else if (command is PlayerJoinCommand join)
+            {
+                // A player joins once. A peer-to-peer host sends a late joiner's join to every peer and again in the
+                // catch-up of any peer whose catch-up reaches the join tick, so a peer can take it twice; the second
+                // is dropped (arrival is caller-owned, as for a reliable duplicate).
+                for (int i = 0; i < list.Count; i++)
+                {
+                    if (list[i] is PlayerJoinCommand held && held.JoinedPlayerId == join.JoinedPlayerId)
+                        return;
+                }
+            }
+            if (command is PlayerJoinCommand joined)
+                _joinTickByPlayer[joined.JoinedPlayerId] = tick;
             list.Add(command);
 
             UpdateBounds(tick);
         }
+
+        // True when AddSystemCommand would drop a reliable command with this sequence number as a duplicate.
+        internal bool IsReliableDuplicate(int playerId, int sequenceNumber)
+            => _reliableSeqHighWater.TryGetValue(playerId, out int hw) && sequenceNumber <= hw;
+
+        // Each player's high-water among the reliable commands before `tick`: one below the lowest sequence
+        // number held at `tick` or later, which a full state applied at `tick` gets back through the catchup;
+        // the current high-water when none is held.
+        internal void SnapshotReliableHighWaterBefore(int tick, Dictionary<int, int> into)
+        {
+            into.Clear();
+            foreach (var kv in _reliableSeqHighWater)
+                into[kv.Key] = kv.Value;
+            foreach (var kv in _systemCommands)
+            {
+                if (kv.Key < tick)
+                    continue;
+                var list = kv.Value;
+                for (int i = 0; i < list.Count; i++)
+                {
+                    if (list[i] is IReliableCommand rel && into.TryGetValue(list[i].PlayerId, out int hw)
+                        && rel.SequenceNumber - 1 < hw)
+                        into[list[i].PlayerId] = rel.SequenceNumber - 1;
+                }
+            }
+        }
+
+        internal void RestoreReliableHighWater(Dictionary<int, int> from)
+        {
+            foreach (var kv in from)
+            {
+                if (kv.Value >= 0)
+                    _reliableSeqHighWater[kv.Key] = kv.Value;
+            }
+        }
+
+        internal int CountSystemCommands(int tick, int playerId)
+        {
+            if (!_systemCommands.TryGetValue(tick, out var list))
+                return 0;
+            int count = 0;
+            for (int i = 0; i < list.Count; i++)
+                if (list[i].PlayerId == playerId)
+                    count++;
+            return count;
+        }
+
+        // The system commands held for `tick` — the buffer's own list, not a copy — or null when there are none.
+        internal List<ICommand> SystemCommandsAt(int tick)
+            => _systemCommands.TryGetValue(tick, out var list) ? list : null;
 
         private void UpdateBounds(int tick)
         {
@@ -289,7 +362,7 @@ namespace xpTURN.Klotho.Input
             return _commands.ContainsKey(tick) && _commands[tick].Count > 0;
         }
 
-#if DEVELOPMENT_BUILD || UNITY_EDITOR
+#if DEBUG || UNITY_EDITOR
         public void DumpTickRange(int fromTick, int toTick)
         {
             if (_logger == null)
@@ -351,7 +424,7 @@ namespace xpTURN.Klotho.Input
             return false;
         }
 
-#if DEVELOPMENT_BUILD || UNITY_EDITOR
+#if DEBUG || UNITY_EDITOR
         public (int lo, int hi) GetBufferedTickRange(int playerId)
         {
             int lo = int.MaxValue;
@@ -384,6 +457,67 @@ namespace xpTURN.Klotho.Input
                     return false;
             }
             return true;
+        }
+
+        /// <summary>
+        /// <see cref="HasAllCommands"/> for the peer-to-peer verified chain: a late joiner in <paramref name="playerIds"/>
+        /// is not required at a tick before its join tick. A rollback below the join tick restores a roster without
+        /// that player and the re-simulation adds it again at the join tick, so by the time the chain walks back over
+        /// those ticks the current roster holds a player nobody sends inputs for there. GC-free.
+        /// </summary>
+        internal bool HasAllJoinedCommands(int tick, List<int> playerIds)
+        {
+            if (!_commands.TryGetValue(tick, out var tickCommands))
+                return false;
+
+            for (int i = 0; i < playerIds.Count; i++)
+            {
+                int playerId = playerIds[i];
+                if (tickCommands.ContainsKey(playerId))
+                    continue;
+                if (IsBeforeJoinTick(tick, playerId))
+                    continue;
+                return false;
+            }
+            return true;
+        }
+
+        /// <summary>The tick of <paramref name="playerId"/>'s join command, or int.MinValue for a player that has none.</summary>
+        internal int JoinTickOf(int playerId)
+            => _joinTickByPlayer.TryGetValue(playerId, out int joinTick) ? joinTick : int.MinValue;
+
+        /// <summary>True when <paramref name="tick"/> is before <paramref name="playerId"/>'s join tick. GC-free.</summary>
+        internal bool IsBeforeJoinTick(int tick, int playerId)
+            => _joinTickByPlayer.TryGetValue(playerId, out int joinTick) && tick < joinTick;
+
+        /// <summary>
+        /// Records <paramref name="playerId"/>'s join tick without its join command: an app restarted to reconnect
+        /// learns its own from the host's reconnect accept, and its full state may predate the join.
+        /// </summary>
+        internal void SetJoinTick(int playerId, int joinTick) => _joinTickByPlayer[playerId] = joinTick;
+
+        internal void ClearJoinTicks() => _joinTickByPlayer.Clear();
+
+        /// <summary>Adds to <paramref name="roster"/> each player whose join command is at <paramref name="tick"/>. GC-free.</summary>
+        internal void AddPlayersJoiningAt(int tick, List<int> roster)
+        {
+            foreach (var kv in _joinTickByPlayer)
+            {
+                if (kv.Value == tick && !roster.Contains(kv.Key))
+                    roster.Add(kv.Key);
+            }
+        }
+
+        /// <summary>The newest tick at which the buffer holds a command of <paramref name="playerId"/>, or int.MinValue. GC-free.</summary>
+        internal int NewestTickOf(int playerId)
+        {
+            int newest = int.MinValue;
+            foreach (var kv in _commands)
+            {
+                if (kv.Key > newest && kv.Value.ContainsKey(playerId))
+                    newest = kv.Key;
+            }
+            return newest;
         }
 
         public void ClearBefore(int tick)
@@ -567,12 +701,12 @@ namespace xpTURN.Klotho.Input
             {
                 foreach (var cmd in tickCommands.Values)
                     _commandListCache.Add(cmd);
-                _commandListCache.Sort(s_playerCommandComparer);
+                CommandSort.Sort(_commandListCache, s_playerCommandComparer);
             }
             // System commands (deterministic order by OrderKey)
             if (_systemCommands.TryGetValue(tick, out var sysCmds))
             {
-                sysCmds.Sort(CompareSystemCommands);
+                CommandSort.Sort(sysCmds, s_systemCommandComparer);
                 for (int i = 0; i < sysCmds.Count; i++)
                     _commandListCache.Add(sysCmds[i]);
             }
@@ -589,8 +723,13 @@ namespace xpTURN.Klotho.Input
 
         // Single source of truth for system/reliable ordering (shared with KlothoEngine's
         // server-sim/replay comparer) — total-order key chain, see Core.CommandOrdering.
-        private static int CompareSystemCommands(ICommand a, ICommand b)
-            => Core.CommandOrdering.Compare(a, b);
+        private static readonly SystemCommandComparer s_systemCommandComparer = new();
+
+        private sealed class SystemCommandComparer : IComparer<ICommand>
+        {
+            public int Compare(ICommand a, ICommand b)
+                => Core.CommandOrdering.Compare(a, b);
+        }
     }
 
     /// <summary>

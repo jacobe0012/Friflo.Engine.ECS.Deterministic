@@ -6,6 +6,33 @@ Unity's importer behave, plus the deterministic-state and connection fixes descr
 The .NET projects remain buildable from this same tree; the branches are no longer identical
 in their bridge implementation.
 
+## Upstream versions and migration
+
+This branch includes [Friflo main at 3929d8ea](https://github.com/friflo/Friflo.Engine.ECS/commit/3929d8ea29c1f80baa48fc21866969a198f321c9)
+and the managed sources and generator from
+[Klotho v0.19.7](https://github.com/xpTURN/Klotho/tree/65db2c42a8acd932711790af25072195438ff1b7).
+The previous Klotho baseline was v0.7.1 with selected fixes. Upgrade the server and all clients
+together. The ready, join, reconnect and full-state messages have changed.
+
+- Persist the entire `PersistedReconnectCredentials`, including `ReconnectToken`. Discard old
+  credentials when upgrading. A session ID and player ID alone cannot reclaim a slot.
+- Rent input commands with `CommandPool.Get<T>()`, assign every payload field and pass ownership
+  to `IFrifloCommandSink.Send`. Copy values needed after `ApplyCommands` before it returns.
+- Klotho replay files now require **v6**. Custom recorders must pass the tick to
+  `SetInitialStateSnapshot(snapshot, hash, tick)`. Re-export older Klotho NavMesh assets for
+  format **v4**. The Friflo FullState payload remains **v5**.
+- The Ready fingerprint describes Klotho's component layout. Keep the Friflo component and
+  script schemas identical across peers. Klotho's `EcsSimulation` features still need explicit
+  integration with `FrifloSimulation`.
+
+For the next Klotho update, compare against the pinned tag above. Map the package's
+`Runtime/` C# sources to `src/Klotho/Runtime/` using the exclusions below, keep the MEL adapter
+under `Runtime/Plugins~/`, and update `Plugins/Analyzers/KlothoGenerator.dll` together with the
+runtime. Preserve the local project files, assembly definitions, compiler polyfills,
+`KlothoConnection.SetDeviceIdProvider` and receive handoff described below. Klotho's
+[license](src/Klotho/LICENSE) and [LiteNetLib's license](src/Klotho/Runtime/ThirdParty/LiteNetLib.v2.1.5~/LICENSE.txt)
+are included with their sources.
+
 ## What Unity compiles
 
 Unity compiles **every** `.cs` it finds under `Assets/`, with no notion of a `.csproj`. A
@@ -20,28 +47,25 @@ dedicated-server host, tooling — is suffixed:
 | `src/Klotho/Bridge/` | `src/Klotho/{Tests~,AotSmoke~,UdpMatch~,Server~,Tools~}/` |
 | `src/Klotho/Analyzers/` (source generator DLL) | `src/Klotho/Runtime/Plugins~/` (needs Microsoft.Extensions.Logging) |
 | | `src/Klotho/Runtime/ECS/DataAsset/Json~/` (Newtonsoft-coupled) |
-| | `src/Klotho/Runtime/ThirdParty/LiteNetLib.v2.1.4~` (see below) |
+| | `src/Klotho/Runtime/ThirdParty/LiteNetLib.v2.1.5~` (see below) |
 
 ### LiteNetLib comes from the consuming project
 
-`Klotho.Runtime` vendors LiteNetLib 2.1.4, and a Unity project that does any networking very
+`Klotho.Runtime` vendors LiteNetLib 2.1.5, and a Unity project that does any networking very
 likely already has `com.revenantx.litenetlib`. Compiling both puts every LiteNetLib type in two
 assemblies, and the errors land on *the game's* files rather than on either copy — a `CS0433`
 for `NetPeer` / `DisconnectInfo` / `INetEventListener` / `DeliveryMethod` at each use site.
 
 So the vendored copy is suffixed and `Klotho.Runtime.asmdef` references the `LiteNetLib` assembly
-instead. **The consuming project must supply `com.revenantx.litenetlib` 2.1.4.**
-
-This is safe rather than a judgement call: the two copies were diffed and are byte-identical
-across all 25 files — the vendored one is plain upstream 2.1.4 with no local changes. Only the
-packaging files (`asmdef` / `csproj` / `package.json`) differ, and those exist solely on the UPM
-side.
+instead. **The consuming project must supply `com.revenantx.litenetlib` matching LiteNetLib 2.1.5.**
 
 The `.csproj` deliberately does *not* exclude the suffixed directory: on the .NET side there is
 no package to collide with, so the server build keeps compiling the vendored sources.
 
-`dotnet build Engine.sln` still builds all of it — `Engine.sln` and the `ProjectReference`
-paths were updated to match. The rename is invisible to the .NET side.
+`dotnet build Engine.sln` also builds the OpenGL sample, which requires an ImageSharp license.
+To test just the bridge and its dependencies, run
+`dotnet test src/Klotho/Tests~/Klotho.Tests.csproj` in both Debug and Release.
+Klotho diagnostics and their regression test now use `DEBUG || UNITY_EDITOR`.
 
 **When adding a directory that Unity must not import, rename it AND update the three places
 that name it**: `Engine.sln`, any `ProjectReference` pointing into it, and — for
@@ -52,22 +76,22 @@ updating its `Exclude` gets pulled straight back into the .NET build. That is ex
 
 ## Assembly definitions
 
-Three `.asmdef` files, all with `noEngineReferences: true` (no UnityEngine dependency) and all
-referencing each other **by name**:
+The three `.asmdef` files reference assemblies **by name**. ECS and Bridge set
+`noEngineReferences: true`.
 
 ```
 Friflo.Engine.ECS          src/ECS/
-Klotho.Runtime             src/Klotho/Runtime/
+Klotho.Runtime             src/Klotho/Runtime/  -> LiteNetLib
 Klotho.Friflo.Bridge       src/Klotho/Bridge/   -> references the two above
 ```
 
 Reference these by name from the consuming project too, never by `GUID:` — see below.
 
-## `.meta` files are not committed
+## Unity metadata
 
-`.gitignore` excludes `src/ECS/**/*.meta` and `src/Klotho/**/*.meta`. Unity generates them next
-to every imported file; committing them would make every submodule pull conflict with whatever
-the local editor generated.
+Unity generates metadata next to every imported file. This branch ignores generated `.meta`
+files under `src/ECS` and `src/Klotho` and tracks the generator's importer settings separately
+in `KlothoGenerator.dll.meta`.
 
 **The consequence is that guids are not stable across clones.** Any `.asmdef` in the consuming
 project that references these assemblies must use the **name** form (`"Friflo.Engine.ECS"`),
@@ -93,7 +117,7 @@ hosts. `[Serialize("id")]`, which does affect the wire format, stays uncondition
 
 ## Language version
 
-`src/ECS` uses file-scoped namespaces (C# 10) in 237 files; `src/Klotho/Bridge` in 13. Unity
+`src/ECS` and `src/Klotho/Bridge` use file-scoped namespaces (C# 10). Unity
 6000.0 defaults to C# 9, so the consuming project must raise the language version — e.g. via
 `xpTURN.Polyfill`'s "Apply Additional Compiler Arguments -langversion", or an
 `Assets/csc.rsp` carrying `-langversion:preview`. Without it these assemblies do not compile
@@ -102,8 +126,8 @@ in Unity.
 ## Source generator
 
 `src/Klotho/Analyzers/KlothoGenerator.dll` is a netstandard2.0 Roslyn incremental generator.
-To make Unity run it, select the DLL in the Project window and tick the **RoslynAnalyzer**
-asset label. Unity will not execute it otherwise.
+Its tracked `.meta` file supplies the **RoslynAnalyzer** asset label. If copying the DLL alone,
+apply the label in Unity's Project window so the generator runs.
 
 ## Deterministic state and NativeAOT registration
 

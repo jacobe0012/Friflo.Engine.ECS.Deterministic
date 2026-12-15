@@ -4,6 +4,7 @@ using xpTURN.Klotho.Logging;
 
 using xpTURN.Klotho.Input;
 using xpTURN.Klotho.Network;
+using xpTURN.Klotho.Replay;
 
 namespace xpTURN.Klotho.Core
 {
@@ -31,13 +32,23 @@ namespace xpTURN.Klotho.Core
         private int _cachedFullStateTick = -1;
         private bool _staticMismatchLogged;
 
+        // Registration audit for the fingerprint sources — see AuditFingerprintSources. One shot per
+        // engine: the flag records that the AUDIT RAN, not that it warned, so a source registered after
+        // the first fingerprint call is never re-examined (a deliberate limit — the sibling startup
+        // warning has the same, earlier, snapshot horizon).
+        private bool _fingerprintSourcesAudited;
+
         // Counts FullStateResponse messages dropped by the silent-ignore guard in
         // HandleFullStateReceived (received outside Requested / expectingFullState state).
         // Exposed to the network-service telemetry emitter.
         private int _unexpectedFullStateDropCount;
         internal int UnexpectedFullStateDropCount => _unexpectedFullStateDropCount;
 
-        // Counts hash-mismatch observations in ApplyFullState. Quantifies post-②-B residual
+        // Local tick-0 state hash, for the bootstrap-FullState comparison in HandleFullStateReceived.
+        // 0 = unavailable (see where it is written), and the comparison is then skipped.
+        private long _bootstrapStateHash;
+
+        // Counts hash-mismatch observations in ApplyFullState. Quantifies the residual
         // divergence frequency — operational input for corrective-reset priority.
         private int _resyncHashMismatchCount;
         internal int ResyncHashMismatchCount => _resyncHashMismatchCount;
@@ -94,7 +105,12 @@ namespace xpTURN.Klotho.Core
 
         /// <summary>
         /// Event handler for ReplaySystem.OnInitialStateSnapshotSet.
-        /// When the game code calls SetInitialStateSnapshot(data, hash), fills _cachedFullState* based on tick 0.
+        /// When the game code calls SetInitialStateSnapshot(data, hash, tick), fills _cachedFullState* based on tick 0.
+        /// The tick is deliberately NOT taken from the caller here: _cachedFullStateTick goes out on the wire
+        /// (SendFullStateResponse in the SD bootstrap-timeout path), so relabelling it would change a wire value.
+        /// It is harmless today because the only sender is the SD SERVER, whose snapshot really is tick 0 — an
+        /// SD client's mid-match snapshot is mislabelled in this cache but never sent. The replay file records
+        /// the true tick separately (IReplayMetadata.InitialStateTick).
         /// The SD Server later reuses this cache in BroadcastFullState at the tail of HandleGameStart.
         /// On P2P / SD Client the cache is not broadcast, but it is always set for consistency and future reuse.
         /// </summary>
@@ -145,7 +161,11 @@ namespace xpTURN.Klotho.Core
             int preResetTotalTicks = ComputeReplayTotalTicks();
             ApplyFullState(CurrentTick, _cachedFullState, _cachedFullStateHash, ApplyReason.CorrectiveReset);
             TruncateReplayForStateJump(ApplyReason.CorrectiveReset, preResetTotalTicks, CurrentTick);
+            ResetInputsAfterFullState(CurrentTick, correctiveReset: true);
             ResetTransientSyncStateAfterFullState(CurrentTick);
+            // A guest verifies a tick only with the host's input for it, so the last tick the host has sent an
+            // input for is the last one a guest can have hashed before this reset reaches it.
+            (_networkService as KlothoNetworkService)?.IgnoreRemoteSyncHashesThrough(Math.Max(CurrentTick - 1, _lastSentCmdTick));
             _lastMatchedSyncTick = CurrentTick;
             _prevMatchedSyncTick = 0;
             ClearPerPeerDesyncState();
@@ -258,6 +278,7 @@ namespace xpTURN.Klotho.Core
 
             _resyncState = ResyncState.Requested;
             _resyncElapsedMs = 0;
+            CloseFollowWindow();
 
             _logger?.KWarning($"[KlothoEngine][FullStateResync] requested (attempt {_resyncRetryCount}/{_simConfig.ResyncMaxRetries})");
             _networkService.SendFullStateRequest(CurrentTick);
@@ -299,8 +320,17 @@ namespace xpTURN.Klotho.Core
         /// Outcome of <see cref="ApplyFullState"/>. Skipped means the retreat guard rejected the
         /// state and NOTHING was applied — callers must skip all post-processing (clearing input
         /// history for a state that was never applied stalls the chain).
+        /// <para><b>DerivativeRebuildFailed</b> — the state was applied AND its hash matched, but the
+        /// game's <see cref="ISimulationCallbacks.OnFullStateApplied"/> hook threw while rebuilding a
+        /// peer-local derivative (navmesh, …). Distinct from HashMismatch on purpose: the restored
+        /// state is trustworthy, so this must NOT take the SD unrecoverable/abort branch — what is
+        /// wrong is this peer's local derivative, which usually means its assets or config disagree
+        /// with the authority's. Re-requesting the same full state re-runs the same deterministic
+        /// rebuild and fails identically, so there is no automatic recovery to trigger; the value
+        /// exists so a caller can refuse to report this peer as healthy and so the KError beside it
+        /// is not the only trace.</para>
         /// </summary>
-        private enum FullStateApplyResult { Applied, Skipped, HashMismatch }
+        private enum FullStateApplyResult { Applied, Skipped, HashMismatch, DerivativeRebuildFailed }
 
         /// <summary>
         /// Common full-state restoration for P2P/SD. The caller performs mode-specific post-processing.
@@ -328,6 +358,19 @@ namespace xpTURN.Klotho.Core
             {
                 _resyncHashMismatchCount++;
                 _logger?.KError($"[KlothoEngine][FullStateResync] hash mismatch: local=0x{localHash:X16}, remote=0x{stateHash:X16}. Deserialization may be non-deterministic - resync state unreliable");
+                // The registered component set is itself state-hash input, so a registry difference
+                // makes every hash differ regardless of world contents. Compare this line with the
+                // other peer's before reading the per-component breakdown below — if they differ,
+                // the components are a symptom and the builds are the cause.
+                //
+                // Information, not Error: this is context for the failure just reported, not a
+                // second failure. Logging it at Error double-counts one problem and — as Unity's
+                // test framework showed — fails any test that deliberately provokes a mismatch and
+                // expects exactly one error. Same level as the component/static diagnostics below.
+                _logger?.KInformation(
+                    $"[KlothoEngine][Registry] local: types={GetLocalLayoutTypeCount()} " +
+                    $"fp=0x{GetLocalLayoutFingerprint():X16} " +
+                    $"— compare with the peer's [Registry] line; a mismatch means different builds (e.g. Unity Editor vs player build)");
 
                 // Diagnostic — per-component hash to identify which component(s) diverged.
                 if (_simulation is xpTURN.Klotho.ECS.EcsSimulation ecsSimDiag)
@@ -347,8 +390,13 @@ namespace xpTURN.Klotho.Core
             if (_simulation is xpTURN.Klotho.ECS.EcsSimulation ecsSim)
                 ecsSim.ClearSnapshots();
 
+            // Mismatches held for a later report describe the state this replaces, and the service's tick moves below,
+            // which would report them all at once.
+            (_networkService as KlothoNetworkService)?.DropHeldSyncHashMismatches();
+
             // 3. Tick synchronization
             CurrentTick = tick;
+            _lateSystemCommandFloorTick = tick;
             
             // Keep the service's piggyback tick in sync — _localTick is otherwise only updated
             // inside tick execution, so every send before the first post-restore tick (LateJoin/
@@ -356,6 +404,14 @@ namespace xpTURN.Klotho.Core
             // receiver's advantage by hundreds of ticks — max throttle right in the catchup
             // window (found via Sweep RelaySealDropCount).
             _networkService?.SetLocalTick(CurrentTick);
+
+            // Peer-to-peer: the roster follows the state a corrective reset, a resync, a late join or a cold reconnect
+            // has brought.
+            if (_simConfig.Mode != NetworkMode.ServerDriven
+                && (reason == ApplyReason.CorrectiveReset || reason == ApplyReason.ResyncRequest || reason == ApplyReason.LateJoin)
+                && _networkService != null
+                && _simulation is IParticipantSource participantSource)
+                RebuildRosterFromState(participantSource);
 
             // 4. Save new snapshot
             SaveSnapshot(CurrentTick);
@@ -396,16 +452,197 @@ namespace xpTURN.Klotho.Core
                 }
             }
 
-            return hashMatched ? FullStateApplyResult.Applied : FullStateApplyResult.HashMismatch;
+            // Peer-local derivative rebuild hook: the restored frame is live from
+            // this point (even on HashMismatch the local sim runs on it), so out-of-hash
+            // derivatives (navmesh) must be rebuilt to match it before the next tick.
+            //
+            // The hook runs on the HashMismatch branch too, deliberately: the local sim keeps
+            // ticking on the restored state either way, so its derivatives have to track it. That
+            // also means an UNTRUSTED building set reaches the rebaker, which is why the rebaker's
+            // re-validation is kept (it is provably redundant on the trusted path — every building
+            // cleared a trial rebake of the whole set at placement time and the checks are all
+            // per-building or pairwise-monotone — but that proof does not cover a mismatched state).
+            // If a check that looks at the building set AS A WHOLE is ever added, that monotonicity
+            // argument breaks and this path throws for the first time.
+            //
+            // Caught here rather than left to the callers because the engine owes them a return
+            // value and cannot undo the apply. A throw escaping this method skips not just this
+            // return but every caller's post-apply bookkeeping — replay truncation, sync-state
+            // reset, and the SD client's StartCatchingUp among them — leaving a live restored state
+            // with half-open books. Catch is deliberately unbounded: the contract this defends is
+            // "the implementation does not throw", and a violation of it arrives as an arbitrary
+            // type, so narrowing to the exceptions today's callee happens to raise would reopen
+            // the hole. The KError below carries the full exception so the breadth costs diagnosis
+            // nothing, and the game seam is expected to handle its own domain errors regardless.
+            bool derivativeRebuildFailed = false;
+
+            // The navmesh half of that rebuild, done by the engine. The restored BuildingComponents
+            // are frame state but the mesh is still whatever this peer had, so it has to be made to
+            // match — and it has to happen HERE rather than on the next tick, because the receive
+            // path compares this peer's nav fingerprint against the sender's post-rebake one
+            // immediately after the apply. A peer one tick stale reports a false mismatch, and that
+            // report is one-shot: the false one consumes the report a real divergence in the same
+            // window would have needed.
+            //
+            // ⚠ Its own block, deliberately NOT inside the `_simulationCallbacks != null` guard
+            // below. The test harnesses initialize without callbacks (three of them, and roughly
+            // fifty call sites), so anything placed behind that guard cannot be reached by a test at
+            // all — a net that is always green. That mistake has been made in this codebase before,
+            // in the same seam, and it is why this reads as duplicated structure rather than being
+            // folded into the block below.
+            //
+            // Runs on the HashMismatch branch too, for the same reason the game hook does: the local
+            // simulation keeps ticking on the restored state either way, so its derivatives have to
+            // track it. That also means an UNTRUSTED building set reaches the rebaker, which is why
+            // the rebaker's re-validation is kept.
+            if (_simulation is xpTURN.Klotho.ECS.EcsSimulation ecsNav && _navRebakeDriver != null)
+            {
+                try
+                {
+                    var navFrame = ecsNav.Frame;
+                    _navRebakeDriver.CorrectNow(ref navFrame);
+                }
+                catch (Exception ex)
+                {
+                    derivativeRebuildFailed = true;
+                    _logger?.KError(
+                        $"[KlothoEngine][FullStateResync] the navmesh correction threw at tick={tick} " +
+                        $"reason={reason} hashMatched={hashMatched} — the state stays applied but this " +
+                        $"peer's navmesh no longer matches it, so the next fingerprint comparison will " +
+                        $"report a divergence this peer caused. {ex}");
+                }
+            }
+
+            if (_simulationCallbacks != null && _simulation is xpTURN.Klotho.ECS.EcsSimulation ecsApplied)
+            {
+                try
+                {
+                    _simulationCallbacks.OnFullStateApplied(this, ecsApplied.Frame);
+                }
+                catch (Exception ex)
+                {
+                    derivativeRebuildFailed = true;
+                    _logger?.KError(
+                        $"[KlothoEngine][FullStateResync] OnFullStateApplied threw at tick={tick} reason={reason} " +
+                        $"hashMatched={hashMatched} — the state stays applied but this peer's out-of-hash " +
+                        $"derivatives (navmesh) no longer match it. Implementations must not throw; the game seam " +
+                        $"should handle its own domain errors. {ex}");
+                }
+            }
+
+            if (!hashMatched)
+                return FullStateApplyResult.HashMismatch;   // the worse signal wins and stays honest
+            return derivativeRebuildFailed
+                ? FullStateApplyResult.DerivativeRebuildFailed
+                : FullStateApplyResult.Applied;
+        }
+
+        private readonly List<int> _participantScratch = new List<int>();
+        private readonly List<int> _rosterScratch = new List<int>();
+
+        /// <summary>
+        /// The roster after a corrective reset, a resync, a late join or a cold reconnect has replaced the state: the
+        /// players the state holds as participants that the network service still lists. The state holds a join from
+        /// its tick on, whether or not this peer had run that tick, and the service's list is what drops a player that
+        /// has left, whose participant entry stays. The local player is no exception: a late joiner whose state is
+        /// from before its join tick is out of its own roster, as it is out of every other peer's, and comes in when it
+        /// runs its join. Players already in the roster keep their order and the others follow in the state's order.
+        /// A state that holds no participant leaves the roster as it is.
+        /// </summary>
+        private void RebuildRosterFromState(IParticipantSource source)
+        {
+            _participantScratch.Clear();
+            if (!source.TryCollectParticipantIds(_participantScratch) || _participantScratch.Count == 0)
+                return;
+
+            var players = _networkService.Players;
+            _rosterScratch.Clear();
+            for (int i = 0; i < _activePlayerIds.Count; i++)
+            {
+                int id = _activePlayerIds[i];
+                if (_participantScratch.Contains(id) && IsListedPlayer(players, id))
+                    _rosterScratch.Add(id);
+            }
+            for (int i = 0; i < _participantScratch.Count; i++)
+            {
+                int id = _participantScratch[i];
+                if (!_rosterScratch.Contains(id) && IsListedPlayer(players, id))
+                    _rosterScratch.Add(id);
+            }
+
+            bool changed = _rosterScratch.Count != _activePlayerIds.Count;
+            for (int i = 0; !changed && i < _rosterScratch.Count; i++)
+                changed = _rosterScratch[i] != _activePlayerIds[i];
+            if (!changed)
+                return;
+
+            // The guests rebuild their rosters to match the host's, so the host's own is expected to come out unchanged.
+            if (_networkService.IsHost)
+                _logger?.KWarning($"[KlothoEngine][Roster] Host roster differs from the restored state: rosterCount={_activePlayerIds.Count}, rebuiltCount={_rosterScratch.Count}, participants={_participantScratch.Count}, tick={CurrentTick}");
+            else
+                _logger?.KInformation($"[KlothoEngine][Roster] Rebuilt from the restored state: rosterCount={_activePlayerIds.Count}, rebuiltCount={_rosterScratch.Count}, participants={_participantScratch.Count}, tick={CurrentTick}");
+
+            _activePlayerIds.Clear();
+            _activePlayerIds.AddRange(_rosterScratch);
+        }
+
+        private static bool IsListedPlayer(IReadOnlyList<IPlayerInfo> players, int playerId)
+        {
+            for (int i = 0; i < players.Count; i++)
+            {
+                if (players[i].PlayerId == playerId)
+                    return true;
+            }
+            return false;
+        }
+
+        /// <summary>
+        /// The input buffer after a full state has actually been applied, reset just before
+        /// <see cref="ResetTransientSyncStateAfterFullState"/> at the same two places.
+        /// A corrective reset keeps the inputs at <paramref name="tick"/> and later on every peer. Each of them is the
+        /// peer's own or one the host holds and relays, so the peers keep agreeing, and an input already sent for one
+        /// of those ticks stays where it was sent. Any other full state clears the buffer, and the catchup brings back
+        /// what the host holds. This peer then goes on after the tick the host sends with the full state: the newest at
+        /// which the host holds this peer's command, an unsealed empty one aside.
+        /// </summary>
+        private void ResetInputsAfterFullState(int tick, bool correctiveReset)
+        {
+            if (correctiveReset)
+            {
+                _inputBuffer.ClearBefore(tick);
+                return;
+            }
+
+            // The catchup brings back the reliable commands held at `tick` and later, and the state holds the effect
+            // of those before it. Each player's high-water for that earlier part survives the clear, so a retry of
+            // one is dropped here as it is on the host.
+            _inputBuffer.SnapshotReliableHighWaterBefore(tick, _reliableHighWaterScratch);
+            _inputBuffer.Clear();
+            _inputBuffer.RestoreReliableHighWater(_reliableHighWaterScratch);
+            _lateJoinPrefillEndTick = int.MinValue;
+            // The forward gap fill starts after the host's tick, so a command lost on the way after that tick is sent
+            // again and none at or before it is. An input that would aim at that tick or before goes to the tick after
+            // it, as after a corrective reset. Below `tick` no input aims that low, and the marker is cleared so that an earlier
+            // reset's cannot match by chance.
+            if (_networkService is KlothoNetworkService service)
+            {
+                int newestHeldTick = service.FullStateNewestHeldTick;
+                _lastSentCmdTick = newestHeldTick;
+                _sentTickAtCorrectiveReset = newestHeldTick >= tick ? newestHeldTick : -1;
+            }
+            else if (_lastSentCmdTick < 0)
+                _lastSentCmdTick = tick - 1;
         }
 
         /// <summary>
         /// Shared transient-state reset after a full state has actually been applied
         /// (HandleFullStateReceived post-processing and the corrective-reset self-apply mirror).
+        /// The input buffer is reset just before, by <see cref="ResetInputsAfterFullState"/>.
         /// </summary>
         private void ResetTransientSyncStateAfterFullState(int tick)
         {
-            _inputBuffer.Clear();
+            for (int i = 0; i < _pendingCommands.Count; i++)
+                CommandPool.Return(_pendingCommands[i]);
             _pendingCommands.Clear();
             // State-jump watermark, NOT a promotion — does not call RecordVerifiedTick.
             // For corrective reset / resync, recording has already been truncated (StopRecording) BEFORE
@@ -446,40 +683,190 @@ namespace xpTURN.Klotho.Core
             if (!_replaySystem.IsRecording) return;
             if (reason != ApplyReason.CorrectiveReset && reason != ApplyReason.ResyncRequest) return;
             int truncateAt = preResetTotalTicks < 0 ? 0 : preResetTotalTicks;
-            _replaySystem.StopRecording(truncateAt);
+            _replaySystem.StopRecording(truncateAt, reason == ApplyReason.CorrectiveReset
+                ? ReplayEndReason.CorrectiveReset
+                : ReplayEndReason.ResyncRequest);
             _logger?.KWarning($"[KlothoEngine][Replay] truncated at {reason}: resetTick={resetTick}, totalTicks={truncateAt}");
         }
 
         /// <summary>
-        /// Sender-side static geometry fingerprint for outbound FullState messages.
-        /// Returns 0 when no static collider service is present.
+        /// Sender-side static environment fingerprint for outbound FullState messages:
+        /// static collider geometry folded with the peer-local navigation fingerprint
+        /// (the navmesh, including runtime rebakes, is outside the state hash).
+        /// Returns 0 when neither source is present (wire sentinel: "not provided").
         /// </summary>
         public long GetLocalStaticFingerprint()
         {
-            if (_simulation is xpTURN.Klotho.ECS.EcsSimulation ecs)
-            {
-                var svc = ecs.GetSystem<xpTURN.Klotho.Deterministic.Physics.IStaticColliderService>();
-                if (svc != null)
-                    return svc.GetStaticFingerprint();
-            }
-            return 0;
+            return ComputeLocalStaticFingerprint();
         }
 
         /// <summary>
-        /// Receiver-side check: compares the server-sent static geometry fingerprint against the local
-        /// one and logs on mismatch. Independent of the state-hash check — static colliders are not part
-        /// of the state hash, so a static-only divergence would otherwise surface only several ticks later
-        /// as a dynamic-body desync. A wire value of 0 means "not provided" and is skipped.
+        /// Static colliders XOR navigation fingerprint. Both sources are per-peer static and
+        /// excluded from the state hash; folding keeps the existing single wire field
+        /// (FullStateResponseMessage.StaticFingerprint) — no wire change. 0 stays reserved as
+        /// the "not provided" sentinel.
+        /// </summary>
+        private long ComputeLocalStaticFingerprint()
+        {
+            if (_simulation is not xpTURN.Klotho.ECS.EcsSimulation)
+                return 0;
+
+            // Component-registry layout is folded in first. It is always present, so peers now
+            // always have something comparable — and a registry difference is worth surfacing
+            // HERE, at join, rather than letting it appear later as an inexplicable state-hash
+            // divergence (the registered type set is state-hash input; see LayoutFingerprint).
+            //
+            // Split into (layout ^ environment) so the Ready path can carry the two halves in
+            // separate wire fields and react to them differently (a layout difference is fatal
+            // from tick 0; an environment difference is not part of the state hash). This value
+            // stays bit-identical to the pre-split fold: the environment half is raw and the
+            // 0 -> 1 sentinel normalization still happens here and only here.
+            long fp = GetLocalLayoutFingerprint()
+                    ^ ComputeLocalEnvironmentFingerprintRaw();
+
+            if (fp == 0)
+                fp = 1; // preserve the 0 = "not provided" wire sentinel
+            return fp;
+        }
+
+        /// <summary>
+        /// Environment half only — static colliders XOR navigation XOR the game's own slot, with the
+        /// component registry deliberately EXCLUDED so the two Ready-path fields stay orthogonal
+        /// (a layout difference must not also move this value). Raw: no 0 -> 1 normalization, so a
+        /// peer with no environment source at all reports 0 and receivers skip it, exactly as the
+        /// combined path treats "not provided".
+        /// </summary>
+        private long ComputeLocalEnvironmentFingerprintRaw() => GetFingerprintBreakdown().Environment;
+
+        /// <summary>
+        /// The four fingerprint terms this peer can report, resolved once. Three consumers need them: the
+        /// environment fold above, the static-mismatch diagnostic in CheckStaticGeometryFingerprint, and the
+        /// replay recording's anchor capture. Each term keeps whatever sentinel its own source defines —
+        /// notably FPNavAgentSystem returns 0 only when there is no mesh and normalizes its own
+        /// 0 -&gt; 1 otherwise — so callers must NOT re-normalize per term. 0 stays "not provided".
+        /// </summary>
+        private readonly struct FingerprintBreakdown
+        {
+            public readonly long Layout;
+            public readonly long StaticCollider;
+            public readonly long Nav;
+            public readonly long Game;
+
+            public FingerprintBreakdown(long layout, long staticCollider, long nav, long game)
+            {
+                Layout = layout;
+                StaticCollider = staticCollider;
+                Nav = nav;
+                Game = game;
+            }
+
+            /// <summary>Environment half — registry deliberately excluded (see the Ready-path split).</summary>
+            public long Environment => StaticCollider ^ Nav ^ Game;
+        }
+
+        private FingerprintBreakdown GetFingerprintBreakdown()
+        {
+            long layout = GetLocalLayoutFingerprint();
+
+            if (_simulation is not xpTURN.Klotho.ECS.EcsSimulation ecs)
+                return new FingerprintBreakdown(layout, 0, 0, 0);
+
+            // Latch FIRST, then count: the audit walks the system list three times and allocates a
+            // small list per interface. Once per engine that is free; per call it would ride along
+            // on every resync and on the replay snapshot path.
+            if (!_fingerprintSourcesAudited)
+                AuditFingerprintSources(ecs);
+
+            var svc = ecs.GetSystem<xpTURN.Klotho.Deterministic.Physics.IStaticColliderService>();
+            var nav = ecs.GetSystem<xpTURN.Klotho.Deterministic.Navigation.INavFingerprintSource>();
+            // The game's own slot. The two sources above are things the engine can see for
+            // itself; this is for what it cannot — a shape catalog, a tuning table, an asset id
+            // map: data that must be identical across builds and is deliberately outside the
+            // state hash. Without it a game with such data has nowhere to put it but inside one
+            // of the engine's terms, which then reports its divergence as a navmesh problem.
+            var game = ecs.GetSystem<xpTURN.Klotho.ECS.IGameFingerprintSource>();
+
+            return new FingerprintBreakdown(
+                layout,
+                svc?.GetStaticFingerprint() ?? 0,
+                nav?.GetNavFingerprint() ?? 0,
+                game?.GetGameFingerprint() ?? 0);
+        }
+
+        /// <summary>
+        /// Reports fingerprint sources that are registered more than once, where the fingerprint is
+        /// resolved. Sibling of <c>WarnOnUnfoldedRebakeInputs</c>: that one says "no source at all",
+        /// this one says "two or more, and only the first is folded".
+        ///
+        /// <para><b>Why here.</b> The three terms above come from <c>GetSystem&lt;T&gt;</c>, which is
+        /// <c>SystemRunner.Find&lt;T&gt;</c> — the FIRST registered match, in registration order. A game
+        /// with two nav systems therefore has exactly one mesh covered, chosen by wiring order, and the
+        /// other one silently outside every cross-peer check. That is worse than silence: the check is
+        /// independent of the state hash, so the uncovered divergence surfaces later as an agent desync
+        /// while the static comparison reports a match.</para>
+        ///
+        /// <para><b>Why not at startup.</b> Registration is the game's to schedule — <c>AddSystem</c> is
+        /// public and the engine has no point that is guaranteed to be after it. Auditing here does not
+        /// fix that, but it aligns the audit with the feature: it sees exactly what the fingerprint
+        /// comparison itself sees, at the same instant. It cannot be blinder than the thing it audits.</para>
+        ///
+        /// <para><b>A warning, not an error</b>, for the reason the sibling records: a second source may
+        /// be a deliberate choice (folded into the game slot instead), and promoting this to a stop
+        /// condition would make those games unjudgeable. Diagnostic only — no term, wire value or
+        /// selection rule changes.</para>
+        /// </summary>
+        private void AuditFingerprintSources(xpTURN.Klotho.ECS.EcsSimulation ecs)
+        {
+            _fingerprintSourcesAudited = true;
+
+            WarnOnMultipleFingerprintSources<xpTURN.Klotho.Deterministic.Physics.IStaticColliderService>(ecs);
+            WarnOnMultipleFingerprintSources<xpTURN.Klotho.Deterministic.Navigation.INavFingerprintSource>(ecs);
+            WarnOnMultipleFingerprintSources<xpTURN.Klotho.ECS.IGameFingerprintSource>(ecs);
+        }
+
+        private void WarnOnMultipleFingerprintSources<T>(xpTURN.Klotho.ECS.EcsSimulation ecs) where T : class
+        {
+            // Buffer per call rather than a cached one: this runs once per engine, and a shared buffer
+            // would be a cross-room race (a server ticks its rooms on the ThreadPool).
+            var found = new List<T>();
+            if (ecs.GetSystems(found) < 2)
+                return;
+
+            // found[0] is the folded one: FindAll and Find walk the same entry list in the same order.
+            // Telling a game to fold the game slot INTO the game slot would be unactionable, so that
+            // case gets its own remedy.
+            string remedy = typeof(T) == typeof(xpTURN.Klotho.ECS.IGameFingerprintSource)
+                ? "Combine them into ONE IGameFingerprintSource whose GetGameFingerprint folds every table "
+                  + "you need compared"
+                : "Fold the extra sources into IGameFingerprintSource.GetGameFingerprint(), or call "
+                  + "GetSystems<T>(List<T>) and fold all of them yourself";
+
+            _logger?.KWarning(
+                $"[KlothoEngine] {found.Count} systems implement {typeof(T).Name}, but only the first " +
+                $"({found[0].GetType().Name}) is folded into the static environment fingerprint — " +
+                $"GetSystem<T> returns the first registered match, so which one that is depends on " +
+                $"registration order. The rest are NOT cross-checked at join, and a divergence in them " +
+                $"surfaces several ticks later as a dynamic-body/agent desync while the static comparison " +
+                $"reports a match. {remedy}. If you already fold them elsewhere, this line is a known " +
+                $"false positive.");
+        }
+
+        /// <summary>
+        /// Receiver-side check: compares the server-sent static environment fingerprint (static
+        /// colliders + navmesh) against the local one and logs on mismatch. Independent of the
+        /// state-hash check — neither source is part of the state hash, so a divergence would
+        /// otherwise surface only several ticks later as a dynamic-body/agent desync. A wire
+        /// value of 0 means "not provided" and is skipped. A navmesh mismatch at join time can
+        /// also mean the joining peer has not yet re-applied runtime rebakes (buildings) from
+        /// the received state — the game seam must rebake after FullState apply.
         /// </summary>
         public void CheckStaticGeometryFingerprint(long serverStaticFingerprint)
         {
             if (serverStaticFingerprint == 0) return;
-            if (_simulation is not xpTURN.Klotho.ECS.EcsSimulation ecs) return;
-            
-            var svc = ecs.GetSystem<xpTURN.Klotho.Deterministic.Physics.IStaticColliderService>();
-            if (svc == null) return;
 
-            long localFp = svc.GetStaticFingerprint();
+            long localFp = ComputeLocalStaticFingerprint();
+            if (localFp == 0) return; // nothing registered locally to compare
+
             if (localFp == serverStaticFingerprint)
             {
                 _staticMismatchLogged = false; // matched — re-arm so a later divergence logs again
@@ -488,14 +875,50 @@ namespace xpTURN.Klotho.Core
 
             if (_staticMismatchLogged) return; // already reported this divergence — suppress per-resync spam
             _staticMismatchLogged = true;
+            // Break the fold down so the reader can tell WHICH source diverged by comparing this
+            // line with the peer's, instead of only knowing that the XOR differs.
+            var fp = GetFingerprintBreakdown();
             _logger?.KError(
-                $"[KlothoEngine] Static geometry mismatch: server=0x{serverStaticFingerprint:X16} local=0x{localFp:X16} — client static registration diverged from server (check RegisterSystems static load)");
+                $"[KlothoEngine] Static environment mismatch: server=0x{serverStaticFingerprint:X16} local=0x{localFp:X16} " +
+                $"— local sources: registry(types={GetLocalLayoutTypeCount()})=0x{fp.Layout:X16} " +
+                $"colliders=0x{fp.StaticCollider:X16} nav=0x{fp.Nav:X16} " +
+                $"game=0x{fp.Game:X16}. " +
+                $"Compare each against the peer's: a registry difference means different builds (e.g. Unity Editor vs player build); " +
+                $"a game difference is whatever that game folded in (shape catalog, tuning tables); " +
+                $"otherwise check RegisterSystems static load / post-FullState rebake");
         }
 
         private void HandleFullStateReceived(int tick, byte[] stateData, long stateHash, FullStateKind kind)
         {
             bool isResync = _resyncState == ResyncState.Requested;
             bool isCorrectiveReset = kind == FullStateKind.CorrectiveReset;
+
+            // The host broadcasts the tick-0 state to everyone at bootstrap. A peer that was present at game
+            // start already produced the identical snapshot locally, so dropping this copy is correct — but
+            // it is not an anomaly, and counting it as one made unexpectedFullStateDrop useless: it fired
+            // exactly once per guest per session, every session. Late joiners are the peers that need the
+            // payload, and they arrive here with _expectingFullState set.
+            //
+            // The drop is also the one moment we can compare tick-0 state across peers for free, so a hash
+            // difference is escalated instead of ignored: it means the two sides disagreed before the first
+            // tick, which no later desync report can attribute. _bootstrapStateHash is taken in
+            // HandleGameStart for every session and cleared by Stop(), so 0 here means the local tick-0
+            // state was never established (this peer never reached HandleGameStart) and there is nothing
+            // to compare against.
+            if (kind == FullStateKind.InitialState && !isResync && !_expectingFullState)
+            {
+                if (_bootstrapStateHash != 0 && _bootstrapStateHash != stateHash)
+                {
+                    _unexpectedFullStateDropCount++;
+                    _logger?.KError(
+                        $"[KlothoEngine][FullStateResync] Bootstrap FullState disagrees with the local tick-0 state: " +
+                        $"remote=0x{stateHash:X16} local=0x{_bootstrapStateHash:X16} — the peers diverged before tick 0 " +
+                        $"(check RegisterSystems static load / OnInitializeWorld determinism)");
+                    return;
+                }
+                _logger?.KDebug($"[KlothoEngine][FullStateResync] Bootstrap FullState ignored — already held locally (tick={tick}, hash=0x{stateHash:X16})");
+                return;
+            }
 
             if (!isResync && !_expectingFullState && !isCorrectiveReset)
             {
@@ -516,7 +939,9 @@ namespace xpTURN.Klotho.Core
             // ResetTransientSyncStateAfterFullState overwrites _lastVerifiedTick to tick-1 (which would
             // include unrecorded predicted ticks). Same clamp value as ComputeReplayTotalTicks.
             int preResetTotalTicks = ComputeReplayTotalTicks();
+            CaptureResyncTransforms();
             var applyResult = ApplyFullState(tick, stateData, stateHash, reason);
+            ComputeResyncErrorDeltas(reason, tick, applyResult);
 
             if (applyResult == FullStateApplyResult.Skipped)
             {
@@ -531,7 +956,12 @@ namespace xpTURN.Klotho.Core
                 return;
             }
 
-            bool hashMatched = applyResult == FullStateApplyResult.Applied;
+            // DerivativeRebuildFailed counts as matched here because it IS matched — the restored
+            // state and its hash are sound, only this peer's out-of-hash derivative rebuild failed.
+            // So the state bookkeeping below is correct as-is and must run. What must NOT happen is
+            // treating the peer as fully healthy, which is why the value is distinct and logged.
+            bool hashMatched = applyResult != FullStateApplyResult.HashMismatch;
+            bool derivativeRebuildFailed = applyResult == FullStateApplyResult.DerivativeRebuildFailed;
 
             // Truncate the replay at a corrective reset / resync (F47): the reset's state jump has no
             // replay record, so replaying past it diverges. Applied OR HashMismatch (both applied state;
@@ -550,7 +980,29 @@ namespace xpTURN.Klotho.Core
             // P2P-only post-processing (new state is the baseline regardless of hash).
             // The matched-sync baseline only advances when the hash agrees so a mismatched
             // tick does not become a known-good rollback target for HandleNetworkDesync.
+            ResetInputsAfterFullState(tick, isCorrectiveReset);
             ResetTransientSyncStateAfterFullState(tick);
+
+            // A guest that restarts at the state's tick mid-match follows the host back up (a late join's catch-up ends
+            // with its own marker and prefill instead).
+            CloseFollowWindow();
+            if (!_networkService.IsHost && (reason == ApplyReason.ResyncRequest || reason == ApplyReason.CorrectiveReset))
+                OpenFollowWindow();
+
+            if (isResync)
+            {
+                // The state replaces every tick before `tick`, and the host may still send hashes it computed for them.
+                (_networkService as KlothoNetworkService)?.IgnoreRemoteSyncHashesThrough(tick - 1);
+            }
+
+            if (isCorrectiveReset)
+            {
+                // A guest hears hashes from the host alone, and the host had verified nothing from the reset tick on.
+                (_networkService as KlothoNetworkService)?.IgnoreRemoteSyncHashesThrough(tick - 1);
+                // Inputs already sent stay where they were sent. InputCommand reads this to tell the first input
+                // after the reset from those.
+                _sentTickAtCorrectiveReset = _lastSentCmdTick;
+            }
 
             if (hashMatched)
             {
@@ -569,7 +1021,14 @@ namespace xpTURN.Klotho.Core
                 if (hashMatched)
                 {
                     _hasCompletedResync = true;
-                    _logger?.KWarning($"[KlothoEngine][FullStateResync] complete: tick={tick}");
+                    // Still "complete" even when the derivative rebuild failed: the state is
+                    // restored and sound, and suppressing the event would strand a game layer
+                    // that waits on it. The qualifier keeps the log from reading clean — the
+                    // KError from ApplyFullState carries the cause.
+                    if (derivativeRebuildFailed)
+                        _logger?.KWarning($"[KlothoEngine][FullStateResync] complete: tick={tick} (WITH a failed peer-local derivative rebuild — see the preceding KError)");
+                    else
+                        _logger?.KWarning($"[KlothoEngine][FullStateResync] complete: tick={tick}");
                     OnResyncCompleted?.Invoke(tick);
                 }
                 else
@@ -622,15 +1081,21 @@ namespace xpTURN.Klotho.Core
         /// machinery): a matched comparison promotes the anchor monotonically and clears that
         /// peer's desync counter; a tick that ever mismatched is vetoed so a host seeing both a
         /// match (peer A) and a mismatch (peer B) for the same tick never anchors on it. Anchor
-        /// integrity is order-independent: the demotion for a poisoned anchor lives in
-        /// HandleNetworkDesync. Absence of comparisons (dropped hashes) skips promotion.
+        /// integrity is order-independent: a mismatch demotes a poisoned anchor here, when it is
+        /// seen, and again in HandleNetworkDesync, when it is reported. Absence of comparisons
+        /// (dropped hashes) skips promotion.
         /// </summary>
         private void HandleSyncHashCompared(int tick, int remotePlayerId, bool matched)
         {
             if (!matched)
             {
                 if (tick > _lastMismatchedSyncTick)
-                    _lastMismatchedSyncTick = tick; // global veto only — demotion is in HandleNetworkDesync
+                    _lastMismatchedSyncTick = tick; // global veto
+                // The network service reports a mismatch only if it still holds a few ticks later, and a match with
+                // another peer may promote the anchor past this tick meanwhile. Demote now, as HandleNetworkDesync does,
+                // so the rung-1 rollback of a report targets a tick before the divergence.
+                if (_lastMatchedSyncTick > 0 && _lastMatchedSyncTick >= tick)
+                    _lastMatchedSyncTick = _prevMatchedSyncTick;
                 return;
             }
 

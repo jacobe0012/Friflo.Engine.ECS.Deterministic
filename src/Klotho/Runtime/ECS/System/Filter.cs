@@ -10,6 +10,7 @@ namespace xpTURN.Klotho.ECS
         private readonly ReadOnlySpan<int> _denseToSparse;
         private readonly int _count;
         private int _index;
+        private FilterMutationGuard _guard;
 
         internal Filter(ComponentStorageFlat<T1> storage1, EntityManager entities)
         {
@@ -17,10 +18,13 @@ namespace xpTURN.Klotho.ECS
             _denseToSparse = storage1.DenseToSparse;   // span derived once in ctor (one MemoryMarshal.Cast)
             _count = storage1.Count;
             _index = 0;
+            _guard = FilterMutationGuard.Create(storage1, _count);
         }
 
         public bool Next(out EntityRef entity)
         {
+            _guard.Check();
+
             while (_index < _count)
             {
                 int entityIndex = _denseToSparse[_index];
@@ -28,6 +32,7 @@ namespace xpTURN.Klotho.ECS
 
                 if (_entities.IsAlive(entityIndex))
                 {
+                    _guard.Record(entityIndex);
                     entity = new EntityRef(entityIndex, _entities.GetVersion(entityIndex));
                     return true;
                 }
@@ -49,6 +54,7 @@ namespace xpTURN.Klotho.ECS
         private readonly ReadOnlySpan<int> _denseToSparse;
         private readonly int _count;
         private int _index;
+        private FilterMutationGuard _guard;
 
         internal Filter(ComponentStorageFlat<T1> storage1, ComponentStorageFlat<T2> storage2, EntityManager entities)
         {
@@ -61,17 +67,21 @@ namespace xpTURN.Klotho.ECS
             {
                 _denseToSparse = storage1.DenseToSparse;
                 _count = storage1.Count;
+                _guard = FilterMutationGuard.Create(storage1, _count);
             }
             else
             {
                 _denseToSparse = storage2.DenseToSparse;
                 _count = storage2.Count;
+                _guard = FilterMutationGuard.Create(storage2, _count);
             }
             _index = 0;
         }
 
         public bool Next(out EntityRef entity)
         {
+            _guard.Check();
+
             while (_index < _count)
             {
                 int entityIndex = _denseToSparse[_index];
@@ -81,6 +91,7 @@ namespace xpTURN.Klotho.ECS
                     && _storage1.Has(entityIndex)
                     && _storage2.Has(entityIndex))
                 {
+                    _guard.Record(entityIndex);
                     entity = new EntityRef(entityIndex, _entities.GetVersion(entityIndex));
                     return true;
                 }
@@ -104,6 +115,7 @@ namespace xpTURN.Klotho.ECS
         private readonly ReadOnlySpan<int> _denseToSparse;
         private readonly int _count;
         private int _index;
+        private FilterMutationGuard _guard;
 
         internal Filter(
             ComponentStorageFlat<T1> storage1,
@@ -119,16 +131,19 @@ namespace xpTURN.Klotho.ECS
             // Select and iterate over the smallest storage
             int min = storage1.Count;
             _denseToSparse = storage1.DenseToSparse;
+            _guard = FilterMutationGuard.Create(storage1, min);
 
             if (storage2.Count < min)
             {
                 min = storage2.Count;
                 _denseToSparse = storage2.DenseToSparse;
+                _guard = FilterMutationGuard.Create(storage2, min);
             }
             if (storage3.Count < min)
             {
                 min = storage3.Count;
                 _denseToSparse = storage3.DenseToSparse;
+                _guard = FilterMutationGuard.Create(storage3, min);
             }
 
             _count = min;
@@ -137,6 +152,8 @@ namespace xpTURN.Klotho.ECS
 
         public bool Next(out EntityRef entity)
         {
+            _guard.Check();
+
             while (_index < _count)
             {
                 int entityIndex = _denseToSparse[_index];
@@ -147,6 +164,7 @@ namespace xpTURN.Klotho.ECS
                     && _storage2.Has(entityIndex)
                     && _storage3.Has(entityIndex))
                 {
+                    _guard.Record(entityIndex);
                     entity = new EntityRef(entityIndex, _entities.GetVersion(entityIndex));
                     return true;
                 }
@@ -172,6 +190,7 @@ namespace xpTURN.Klotho.ECS
         private readonly ReadOnlySpan<int> _denseToSparse;
         private readonly int _count;
         private int _index;
+        private FilterMutationGuard _guard;
 
         internal Filter(
             ComponentStorageFlat<T1> storage1,
@@ -188,10 +207,11 @@ namespace xpTURN.Klotho.ECS
 
             int min = storage1.Count;
             _denseToSparse = storage1.DenseToSparse;
+            _guard = FilterMutationGuard.Create(storage1, min);
 
-            if (storage2.Count < min) { min = storage2.Count; _denseToSparse = storage2.DenseToSparse; }
-            if (storage3.Count < min) { min = storage3.Count; _denseToSparse = storage3.DenseToSparse; }
-            if (storage4.Count < min) { min = storage4.Count; _denseToSparse = storage4.DenseToSparse; }
+            if (storage2.Count < min) { min = storage2.Count; _denseToSparse = storage2.DenseToSparse; _guard = FilterMutationGuard.Create(storage2, min); }
+            if (storage3.Count < min) { min = storage3.Count; _denseToSparse = storage3.DenseToSparse; _guard = FilterMutationGuard.Create(storage3, min); }
+            if (storage4.Count < min) { min = storage4.Count; _denseToSparse = storage4.DenseToSparse; _guard = FilterMutationGuard.Create(storage4, min); }
 
             _count = min;
             _index = 0;
@@ -199,6 +219,8 @@ namespace xpTURN.Klotho.ECS
 
         public bool Next(out EntityRef entity)
         {
+            _guard.Check();
+
             while (_index < _count)
             {
                 int entityIndex = _denseToSparse[_index];
@@ -210,6 +232,7 @@ namespace xpTURN.Klotho.ECS
                     && _storage3.Has(entityIndex)
                     && _storage4.Has(entityIndex))
                 {
+                    _guard.Record(entityIndex);
                     entity = new EntityRef(entityIndex, _entities.GetVersion(entityIndex));
                     return true;
                 }
@@ -237,6 +260,7 @@ namespace xpTURN.Klotho.ECS
         private readonly ReadOnlySpan<int> _denseToSparse;
         private readonly int _count;
         private int _index;
+        private FilterMutationGuard _guard;
 
         internal Filter(
             ComponentStorageFlat<T1> storage1,
@@ -255,11 +279,12 @@ namespace xpTURN.Klotho.ECS
 
             int min = storage1.Count;
             _denseToSparse = storage1.DenseToSparse;
+            _guard = FilterMutationGuard.Create(storage1, min);
 
-            if (storage2.Count < min) { min = storage2.Count; _denseToSparse = storage2.DenseToSparse; }
-            if (storage3.Count < min) { min = storage3.Count; _denseToSparse = storage3.DenseToSparse; }
-            if (storage4.Count < min) { min = storage4.Count; _denseToSparse = storage4.DenseToSparse; }
-            if (storage5.Count < min) { min = storage5.Count; _denseToSparse = storage5.DenseToSparse; }
+            if (storage2.Count < min) { min = storage2.Count; _denseToSparse = storage2.DenseToSparse; _guard = FilterMutationGuard.Create(storage2, min); }
+            if (storage3.Count < min) { min = storage3.Count; _denseToSparse = storage3.DenseToSparse; _guard = FilterMutationGuard.Create(storage3, min); }
+            if (storage4.Count < min) { min = storage4.Count; _denseToSparse = storage4.DenseToSparse; _guard = FilterMutationGuard.Create(storage4, min); }
+            if (storage5.Count < min) { min = storage5.Count; _denseToSparse = storage5.DenseToSparse; _guard = FilterMutationGuard.Create(storage5, min); }
 
             _count = min;
             _index = 0;
@@ -267,6 +292,8 @@ namespace xpTURN.Klotho.ECS
 
         public bool Next(out EntityRef entity)
         {
+            _guard.Check();
+
             while (_index < _count)
             {
                 int entityIndex = _denseToSparse[_index];
@@ -279,6 +306,7 @@ namespace xpTURN.Klotho.ECS
                     && _storage4.Has(entityIndex)
                     && _storage5.Has(entityIndex))
                 {
+                    _guard.Record(entityIndex);
                     entity = new EntityRef(entityIndex, _entities.GetVersion(entityIndex));
                     return true;
                 }
@@ -305,6 +333,7 @@ namespace xpTURN.Klotho.ECS
         private readonly ReadOnlySpan<int> _denseToSparse;
         private readonly int _count;
         private int _index;
+        private FilterMutationGuard _guard;
 
         internal FilterWithout(
             ComponentStorageFlat<T1> storage1,
@@ -317,10 +346,13 @@ namespace xpTURN.Klotho.ECS
             _denseToSparse = storage1.DenseToSparse;
             _count = storage1.Count;
             _index = 0;
+            _guard = FilterMutationGuard.Create(storage1, _count);
         }
 
         public bool Next(out EntityRef entity)
         {
+            _guard.Check();
+
             while (_index < _count)
             {
                 int entityIndex = _denseToSparse[_index];
@@ -330,6 +362,7 @@ namespace xpTURN.Klotho.ECS
                     && _storage1.Has(entityIndex)
                     && !_exclude.Has(entityIndex))
                 {
+                    _guard.Record(entityIndex);
                     entity = new EntityRef(entityIndex, _entities.GetVersion(entityIndex));
                     return true;
                 }
@@ -351,6 +384,7 @@ namespace xpTURN.Klotho.ECS
         private readonly ReadOnlySpan<int> _denseToSparse;
         private readonly int _count;
         private int _index;
+        private FilterMutationGuard _guard;
 
         internal FilterWithout(
             ComponentStorageFlat<T1> storage1,
@@ -367,17 +401,21 @@ namespace xpTURN.Klotho.ECS
             {
                 _denseToSparse = storage1.DenseToSparse;
                 _count = storage1.Count;
+                _guard = FilterMutationGuard.Create(storage1, _count);
             }
             else
             {
                 _denseToSparse = storage2.DenseToSparse;
                 _count = storage2.Count;
+                _guard = FilterMutationGuard.Create(storage2, _count);
             }
             _index = 0;
         }
 
         public bool Next(out EntityRef entity)
         {
+            _guard.Check();
+
             while (_index < _count)
             {
                 int entityIndex = _denseToSparse[_index];
@@ -388,6 +426,7 @@ namespace xpTURN.Klotho.ECS
                     && _storage2.Has(entityIndex)
                     && !_exclude.Has(entityIndex))
                 {
+                    _guard.Record(entityIndex);
                     entity = new EntityRef(entityIndex, _entities.GetVersion(entityIndex));
                     return true;
                 }
@@ -411,6 +450,7 @@ namespace xpTURN.Klotho.ECS
         private readonly ReadOnlySpan<int> _denseToSparse;
         private readonly int _count;
         private int _index;
+        private FilterMutationGuard _guard;
 
         internal FilterWithout(
             ComponentStorageFlat<T1> storage1,
@@ -427,9 +467,10 @@ namespace xpTURN.Klotho.ECS
 
             int min = storage1.Count;
             _denseToSparse = storage1.DenseToSparse;
+            _guard = FilterMutationGuard.Create(storage1, min);
 
-            if (storage2.Count < min) { min = storage2.Count; _denseToSparse = storage2.DenseToSparse; }
-            if (storage3.Count < min) { min = storage3.Count; _denseToSparse = storage3.DenseToSparse; }
+            if (storage2.Count < min) { min = storage2.Count; _denseToSparse = storage2.DenseToSparse; _guard = FilterMutationGuard.Create(storage2, min); }
+            if (storage3.Count < min) { min = storage3.Count; _denseToSparse = storage3.DenseToSparse; _guard = FilterMutationGuard.Create(storage3, min); }
 
             _count = min;
             _index = 0;
@@ -437,6 +478,8 @@ namespace xpTURN.Klotho.ECS
 
         public bool Next(out EntityRef entity)
         {
+            _guard.Check();
+
             while (_index < _count)
             {
                 int entityIndex = _denseToSparse[_index];
@@ -448,6 +491,7 @@ namespace xpTURN.Klotho.ECS
                     && _storage3.Has(entityIndex)
                     && !_exclude.Has(entityIndex))
                 {
+                    _guard.Record(entityIndex);
                     entity = new EntityRef(entityIndex, _entities.GetVersion(entityIndex));
                     return true;
                 }
@@ -473,6 +517,7 @@ namespace xpTURN.Klotho.ECS
         private readonly ReadOnlySpan<int> _denseToSparse;
         private readonly int _count;
         private int _index;
+        private FilterMutationGuard _guard;
 
         internal FilterWithout(
             ComponentStorageFlat<T1> storage1,
@@ -491,10 +536,11 @@ namespace xpTURN.Klotho.ECS
 
             int min = storage1.Count;
             _denseToSparse = storage1.DenseToSparse;
+            _guard = FilterMutationGuard.Create(storage1, min);
 
-            if (storage2.Count < min) { min = storage2.Count; _denseToSparse = storage2.DenseToSparse; }
-            if (storage3.Count < min) { min = storage3.Count; _denseToSparse = storage3.DenseToSparse; }
-            if (storage4.Count < min) { min = storage4.Count; _denseToSparse = storage4.DenseToSparse; }
+            if (storage2.Count < min) { min = storage2.Count; _denseToSparse = storage2.DenseToSparse; _guard = FilterMutationGuard.Create(storage2, min); }
+            if (storage3.Count < min) { min = storage3.Count; _denseToSparse = storage3.DenseToSparse; _guard = FilterMutationGuard.Create(storage3, min); }
+            if (storage4.Count < min) { min = storage4.Count; _denseToSparse = storage4.DenseToSparse; _guard = FilterMutationGuard.Create(storage4, min); }
 
             _count = min;
             _index = 0;
@@ -502,6 +548,8 @@ namespace xpTURN.Klotho.ECS
 
         public bool Next(out EntityRef entity)
         {
+            _guard.Check();
+
             while (_index < _count)
             {
                 int entityIndex = _denseToSparse[_index];
@@ -514,6 +562,7 @@ namespace xpTURN.Klotho.ECS
                     && _storage4.Has(entityIndex)
                     && !_exclude.Has(entityIndex))
                 {
+                    _guard.Record(entityIndex);
                     entity = new EntityRef(entityIndex, _entities.GetVersion(entityIndex));
                     return true;
                 }
@@ -541,6 +590,7 @@ namespace xpTURN.Klotho.ECS
         private readonly ReadOnlySpan<int> _denseToSparse;
         private readonly int _count;
         private int _index;
+        private FilterMutationGuard _guard;
 
         internal FilterWithout(
             ComponentStorageFlat<T1> storage1,
@@ -561,11 +611,12 @@ namespace xpTURN.Klotho.ECS
 
             int min = storage1.Count;
             _denseToSparse = storage1.DenseToSparse;
+            _guard = FilterMutationGuard.Create(storage1, min);
 
-            if (storage2.Count < min) { min = storage2.Count; _denseToSparse = storage2.DenseToSparse; }
-            if (storage3.Count < min) { min = storage3.Count; _denseToSparse = storage3.DenseToSparse; }
-            if (storage4.Count < min) { min = storage4.Count; _denseToSparse = storage4.DenseToSparse; }
-            if (storage5.Count < min) { min = storage5.Count; _denseToSparse = storage5.DenseToSparse; }
+            if (storage2.Count < min) { min = storage2.Count; _denseToSparse = storage2.DenseToSparse; _guard = FilterMutationGuard.Create(storage2, min); }
+            if (storage3.Count < min) { min = storage3.Count; _denseToSparse = storage3.DenseToSparse; _guard = FilterMutationGuard.Create(storage3, min); }
+            if (storage4.Count < min) { min = storage4.Count; _denseToSparse = storage4.DenseToSparse; _guard = FilterMutationGuard.Create(storage4, min); }
+            if (storage5.Count < min) { min = storage5.Count; _denseToSparse = storage5.DenseToSparse; _guard = FilterMutationGuard.Create(storage5, min); }
 
             _count = min;
             _index = 0;
@@ -573,6 +624,8 @@ namespace xpTURN.Klotho.ECS
 
         public bool Next(out EntityRef entity)
         {
+            _guard.Check();
+
             while (_index < _count)
             {
                 int entityIndex = _denseToSparse[_index];
@@ -586,6 +639,7 @@ namespace xpTURN.Klotho.ECS
                     && _storage5.Has(entityIndex)
                     && !_exclude.Has(entityIndex))
                 {
+                    _guard.Record(entityIndex);
                     entity = new EntityRef(entityIndex, _entities.GetVersion(entityIndex));
                     return true;
                 }

@@ -158,10 +158,12 @@ namespace xpTURN.Klotho.Network
                 System.Buffers.ArrayPool<byte>.Shared.Return(rangeData);
                 info.LastSentTick = toTick;
 
-                // Catchup completes when host has delivered input up to JoinTick (the tick
-                // guest's first command targets). Beyond this point, guest's own command stream
-                // + normal P2P broadcast suffices.
-                if (info.LastSentTick >= info.JoinTick)
+                // Catchup completes when host has delivered input up to CatchupEndTick. Beyond this
+                // point the host held nothing when it served the full state, so guest's own command
+                // stream + normal P2P broadcast suffices. It also waits for the guest's CatchupComplete: a guest
+                // whose loop stopped after the full state is still running confirmed ticks only, and takes the
+                // host's verified input until it has caught up.
+                if (info.LastSentTick >= info.CatchupEndTick && info.CompletionReceived)
                     _completedLateJoinCatchups.Add(info.PeerId);
             }
 
@@ -173,6 +175,39 @@ namespace xpTURN.Klotho.Network
                 _logger?.KInformation($"[KlothoNetworkService][LateJoinCatchup] Catchup complete: peerId={peerId}, verifiedTick={verifiedTick}");
             }
             _completedLateJoinCatchups.Clear();
+        }
+
+        // The last tick a catch-up has to carry. The host has already sent out or relayed every command its
+        // input buffer holds, and a peer that takes a full state holds none of them: a player whose lead is
+        // longer than the host's, a late joiner's pre-join empty input, a pending PlayerJoinCommand.
+        private int CatchupEndTickFor(int minimumEndTick)
+        {
+            int newestHeldTick = (_engine as KlothoEngine)?.NewestBufferedTick ?? minimumEndTick;
+            return newestHeldTick > minimumEndTick ? newestHeldTick : minimumEndTick;
+        }
+
+        // Sends the peer every command the host holds from fromTick on, verified or not, as one input batch.
+        private void SendHeldInputs(int peerId, int fromTick)
+        {
+            int toTick = (_engine as KlothoEngine)?.NewestBufferedTick ?? fromTick - 1;
+            if (toTick < fromTick)
+                return;
+
+            if (!_engine.TrySerializeVerifiedInputRange(fromTick, toTick, out byte[] rangeData, out int len))
+                return;
+
+            var msg = _spectatorInputMessageCache;
+            msg.StartTick = fromTick;
+            msg.TickCount = toTick - fromTick + 1;
+            msg.InputData = rangeData;
+            msg.InputDataLength = len;
+
+            using (var serialized = _messageSerializer.SerializePooled(msg))
+            {
+                _transport.Send(peerId, serialized.Data, serialized.Length, DeliveryMethod.ReliableOrdered);
+            }
+
+            System.Buffers.ArrayPool<byte>.Shared.Return(rangeData);
         }
 
         // Track repeated serialize failures per LateJoin peer to surface OldestTick races.
@@ -220,6 +255,19 @@ namespace xpTURN.Klotho.Network
                         SendSpectatorCatchupInputs(spectator);
                     }
                 }
+            }
+        }
+
+        // A rollback re-ran ticks a spectator was already sent, and a system command stored late is in them only
+        // now: the next batch resends the range from the rolled-back tick. -1 marks a spectator not yet started.
+        private void HandleRollbackExecuted(int fromTick, int resolvedTick)
+        {
+            if (resolvedTick <= 0)
+                return;
+            for (int i = 0; i < _spectators.Count; i++)
+            {
+                if (_spectators[i].LastSentTick >= resolvedTick)
+                    _spectators[i].LastSentTick = resolvedTick - 1;
             }
         }
 

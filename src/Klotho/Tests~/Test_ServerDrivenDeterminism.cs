@@ -161,10 +161,10 @@ public static class Test_ServerDrivenDeterminism
             // predicting its opponent therefore gets it wrong and must roll back when the server's
             // verified state arrives - which is the path worth testing. It stays a pure function of
             // (playerId, tick), so a re-simulation of the same tick produces the same command.
-            sink.Send(new NudgeCommand {
-                dx = (tick * 7 + playerId * 13) % 5,
-                dy = (tick * 3 + playerId * 11) % 4,
-            });
+            var command = CommandPool.Get<NudgeCommand>();
+            command.dx = (tick * 7 + playerId * 13) % 5;
+            command.dy = (tick * 3 + playerId * 11) % 4;
+            sink.Send(command);
         }
 
         /// <inheritdoc />

@@ -106,7 +106,7 @@ The lobby→session credential handoff that crosses this boundary (ticket carria
 │tion    │ │fer       │            │Transport   │ │Messages  │
 └───┬────┘ └──────────┘            └────────────┘ └──────────┘
     │
-    ├──── (ECS) Frame ──── EntityManager + ComponentStorage[]
+    ├──── (ECS) Frame ──── EntityManager + one byte[] heap of ComponentStorageFlat views
     ├──── SystemRunner ──── ISystem[]
     ├──── FrameRingBuffer (ECS snapshots)
     └──── RingSnapshotManager (IStateSnapshot)
@@ -138,6 +138,7 @@ The lobby→session credential handoff that crosses this boundary (ticket carria
 │   │   ├── Gameplay/       built-in component / system / command / event reference implementations
 │   │   │                   (xpTURN.Klotho.Gameplay, noEngineReferences)
 │   │   ├── Diagnostics/    FaultInjection, FaultInjectionLoader, RttSpikeMetricsCollector
+│   │   ├── LowLevel/       KUnsafe (unsafe span/pointer helpers)
 │   │   ├── Input/          IInputBuffer, IInputPredictor, IInputHandler, InputBuffer
 │   │   ├── Network/        IKlothoNetworkService, IServerDrivenNetworkService, INetworkTransport,
 │   │   │                   KlothoNetworkService, ServerDrivenClientService, ServerNetworkService,
@@ -147,31 +148,52 @@ The lobby→session credential handoff that crosses this boundary (ticket carria
 │   │   ├── State/          IStateSnapshot, IStateSnapshotManager, RingSnapshotManager
 │   │   ├── Serialization/  SpanWriter, SpanReader, SerializationBuffer, ISpanSerializable
 │   │   ├── Replay/         IReplaySystem, ReplayRecorder, ReplayPlayer, ReplayData
-│   │   ├── ECS/            Frame, EntityManager, ComponentStorage, ComponentStorageRegistry,
-│   │   │                   EntityPrototypeRegistry, IEntityPrototype, SystemRunner,
-│   │   │                   FrameRingBuffer, EcsSimulation, FixedString32/64,
-│   │   │                   ISystem/IInitSystem/ICommandSystem/ISyncEventSystem/ISignal family
+│   │   ├── ECS/            Core/ (Frame, EntityManager, EntityRef, ComponentStorageFlat,
+│   │   │                          ComponentStorageRegistry, StorageLayout, EntityPrototypeRegistry,
+│   │   │                          IEntityPrototype, FixedString32/64, StateHashBreakdown,
+│   │   │                          StateHashRing, IStorageReflector)
+│   │   │                   Attributes/ ([KlothoComponent], [KlothoSingletonComponent],
+│   │   │                                [KlothoCleanup]+CleanupMode, [KlothoCoreComponent])
+│   │   │                   System/ (ISystem/IInitSystem/IDestroySystem/ICommandSystem/
+│   │   │                            ISyncEventSystem/IEntityCreated·DestroyedSystem,
+│   │   │                            ISignal family, ISnapshotParticipant, Filter, SystemRunner)
+│   │   │                   Snapshot/ (FrameRingBuffer) · Components/ · Systems/ (EventSystem)
+│   │   │                   Diagnostics/ (ComponentMemoryReport, ComponentMemoryPeakSampler,
+│   │   │                                 SystemPerfMonitor) · FSM/ (HFSM) · EcsSimulation
 │   │   │                   DataAsset/ (IDataAsset, DataAssetRegistry, DataAssetRef,
 │   │   │                               DataAssetReader/Writer, [KlothoDataAsset(typeId)],
 │   │   │                               Json/ — xpTURN.Klotho.DataAsset.Json assembly)
-│   │   ├── Deterministic/  FP64, FPVector2/3/4, FPQuaternion, FPMatrix, FPPhysicsWorld,
-│   │   │                   FPStaticCollider, FPStaticBVH, FPStaticColliderSerializer,
-│   │   │                   FPNavMesh, FPNavMeshSerializer, NavAgentComponent, FPNavAgentSystem,
-│   │   │                   DeterministicRandom, FPAnimationCurve, etc.
+│   │   ├── Deterministic/  Math/ (FP64, FPVector2/3/4, FPQuaternion, FPMatrix)
+│   │   │                   Geometry/ (FPBounds, FPRay, FPPlane, FPCapsule, FPSphere)
+│   │   │                   Physics/ (FPPhysicsWorld, FPStaticCollider, FPStaticBVH,
+│   │   │                             FPStaticColliderSerializer, solver / narrowphase / sweep)
+│   │   │                   Navigation/ (FPNavMesh, FPNavMeshSerializer, FPNavMeshBuildPipeline,
+│   │   │                                NavAgentComponent, FPNavAgentSystem, FPNavAvoidance,
+│   │   │                                FPNavMeshObstacleExtractor, and the runtime rebaker —
+│   │   │                                FPNavMeshRebaker, FPNavMeshRebakeDriver,
+│   │   │                                FPNavMeshPlacementValidator, FPNavAgentInstaller,
+│   │   │                                FPBuildingShapeCatalog, FPConstrainedDelaunay)
+│   │   │                   Random/ (DeterministicRandom) · Curve/ (FPAnimationCurve)
 │   │   ├── LiteNetLib/     LiteNetLibTransport — INetworkTransport implementation
 │   │   │                   (xpTURN.Klotho.LiteNetLib, noEngineReferences)
-│   │   └── ThirdParty/     vendored: LiteNetLib.v2.1.4 (UDP networking)
+│   │   └── ThirdParty/     vendored: LiteNetLib.v2.1.5 (UDP networking)
 │   ├── Unity/              Unity adapter — USimulationConfig, USessionConfig, EcsDebugBridge,
+│   │                       KlothoSessionDriver, KlothoSessionFlowAsync, KlothoConnectionAsync,
+│   │                       KlothoAutoReconnect, PlayerPrefsReconnectCredentialsStore,
+│   │                       UnityDeviceIdProvider, KlothoLogger,
+│   │                       KlothoFlowSetupBuilderUnityExtensions (WithUnityDefaults)
 │   │                       View/ (EntityView, EntityViewComponent, EntityViewFactory,
 │   │                              EntityViewUpdater, IEntityViewPool, DefaultEntityViewPool,
 │   │                              BindBehaviour, ViewFlags, VerifiedFrameInterpolator,
 │   │                              UpdatePositionParameter, ErrorVisualState)
-│   │                       FPStaticColliderOverride, FPStaticColliderVisualizer,
+│   │                       Physics/ (FPStaticColliderOverride, FPStaticColliderVisualizer)
+│   │                       Deterministic/ · Diagnostics/ · Prefabs/
 │   │                       Logging/ (UnityDebugSink, KLogBuilderUnityExtensions)
 │   │   └── Editor/         NavMesh/ (FPNavMeshExporter, Visualizer Window/Overlay/Simulator/Interaction)
-│   │                       Physics/ (FPStaticColliderExporterWindow, FPStaticColliderConverter)
-│   │                       ECS/ (EntityComponentVisualizerWindow, FrameHeapBenchmarkWindow)
-│   │                       FSM/ (HFSMVisualizerWindow)
+│   │                       Physics/ (FPStaticColliderExporterWindow, FPStaticColliderConverter,
+│   │                                 FPPhysicsWorldVisualizerEditor)
+│   │                       ECS/ (EntityComponentVisualizerWindow, ComponentReflectionCache)
+│   │                       FSM/ (HFSMVisualizerWindow, HFSMStateTreeRenderer, HFSMReflectionCache)
 │   │                       DataAsset/ (JsonToBytesConverter)
 │   ├── Godot~/             Godot (.NET) adapter — Adapters/ (EntityViewNode, EntityViewUpdaterNode,
 │   │                       GodotSessionDriver, GodotConnectionAsync, GodotSessionFlowAsync,
@@ -184,6 +206,8 @@ The lobby→session credential handoff that crosses this boundary (ticket carria
 │   │   └── Adapters/Editor/  Godot editor tools — NavMesh (GodotFPNavMeshExporter, Visualizer/Dock/Overlay/Simulator/Interaction),
 │   │                       StaticCollider (GodotFPStaticColliderExporter/Converter/Viewer),
 │   │                       DataAsset (KlothoDataAssetConvertTool, KlothoJsonContextMenu) · plugin.gd EditorPlugin
+│   │   └── Adapters/Physics/ GodotFPPhysicsWorldVisualizer, GodotFPPhysicsDebugPanel,
+│   │                       GodotFPPhysicsImmediateDrawer
 │   ├── Plugins/Analyzers/  KlothoGenerator.dll (Roslyn source generator, RoslynAnalyzer label)
 │   ├── Plugins~/Logging.Mel/  opt-in MEL interop adapter (UPM "Import Sample" → MEL Logging Plugin)
 │   └── Server~/            dedicated-server build assets (per-assembly csproj mirroring client
@@ -191,20 +215,35 @@ The lobby→session credential handoff that crosses this boundary (ticket carria
 │                           Session/SimulationConfigLoader)
 │
 ├── Samples/                ← standalone sample projects (each consumes the package via `file:`)
-│   ├── Brawler/            4-player fighting-game sample (+ dedicated server, NavMesh, tests)
+│   ├── Brawler/            4-player fighting-game sample (+ dedicated server, NavMesh, EditMode tests)
 │   ├── P2pSample/          minimal P2P sample (Unity)
 │   ├── SdSample/           minimal ServerDriven sample (Unity client + .NET 8 dedicated server)
 │   ├── GodotP2pSample/     minimal P2P sample (Godot .NET)
-│   ├── GodotSdSample/      minimal ServerDriven sample (Godot client + .NET 8 dedicated server)
+│   ├── GodotSdSample/      minimal ServerDriven sample (Godot client) + GodotSdSampleServer/
+│   ├── GodotPolySample/    Godot sample exercising the runtime NavMesh rebake / placement path
+│   ├── GodotNetCheck/ · GodotDeterminismCheck/   Godot cross-runtime harnesses
+│   ├── DevLobbyServer/     reference lobby stack (+ DevLobbyServer.Tests)
+│   ├── IdentityP2pRef/ · IdentitySdRef/          player-identity reference services
+│   ├── Klotho.Runtime.Tests/  the main engine-agnostic NUnit suite (net8.0, plain `dotnet test`)
+│   ├── Unity2022.Tests/    Unity 2022.3 compile/EditMode compatibility project
 │   └── LoggingMelConsole/  .NET console sample (IKLogger → Microsoft.Extensions.Logging)
 │
 ├── Docs/                   ← documentation
+├── dist/                   ← packed Godot addon output
 └── Tools/                  ← .NET tooling (not redistributed)
-    ├── KlothoGenerator/         Roslyn source generator project (built by gen.sh)
-    ├── KlothoGenerator.Tests/   generator unit tests
+    ├── KlothoGenerator/         Roslyn source generator + analyzers (built by gen.sh)
+    ├── KlothoGenerator.Tests/   generator / analyzer unit tests
     ├── DeterminismVerification/ determinism verification (.NET console)
     ├── PhysicsDeterminismProbe/ cross-platform FP determinism probe
-    └── gen.sh                   generator build script
+    ├── RtsNavBench/             headless navigation crowd benchmark (tick timings + state hashes)
+    ├── gen.sh                   generator build script
+    ├── pack-godot-addon.sh      packs com.xpturn.klotho into dist/addons/klotho
+    │                            ([OUT_DIR] [CONFIG]; CONFIG = Release (default) | Debug — a Release
+    │                             addon compiles the dev-only diagnostics out)
+    ├── deploy-addon-to-samples.sh  syncs the packed addon into the Godot samples ([CONFIG], forwarded)
+    └── run-all-tests.sh         full-suite runner (dotnet Debug + Release by default — `--debug`
+                                 restores Debug-only; a suite that produced no result file is
+                                 reported as missing and fails the run)
 ```
 
 ---
@@ -272,30 +311,56 @@ Configuration is split into two layers.
 | MaxUnackedInputs | 30 | count | (SD) Cap on accumulated unacknowledged inputs (warning emitted on overflow) |
 | ServerSnapshotRetentionTicks | 0 | ticks | (SD) Server snapshot ring-buffer slots. **0 = auto** (TickRate × 10). Independent of MaxRollbackTicks — used for FullStateRequest replies |
 | SDInputLeadTicks | 0 | ticks | (SD) Initial client lead ticks at game start. **0 = auto (default 10)**. Reused on LateJoin/Reconnect. Additive with InputDelayTicks |
-| EnableErrorCorrection | false | bool | Enable Error Correction (default off). Enable selectively in high-latency / multiplayer scenarios |
-| InterpolationDelayTicks | 3 | ticks | View-layer snapshot interpolation delay (used by RenderClock.VerifiedBaseTick = LastVerifiedTick - InterpolationDelayTicks). Recommended [1, 3]. Fixed value — applied as-is by the live render clock, no dynamic adjustment |
-| LateJoinDelaySafety | 2 | ticks | Safety margin added to RTT-based extra-delay computation on Sync / LateJoin / Reconnect. Also used as the standalone fallback when avgRtt is invalid / out of the sane range |
-| RttSanityMaxMs | 240 | ms | Upper bound for accepting avgRtt as a sane measurement. Samples exceeding this fall back to `LateJoinDelaySafety` only |
-| QuorumMissDropTicks | 20 | ticks | (P2P) Quorum-miss watchdog threshold. If a remote peer's input is missing at `_lastVerifiedTick + 1` for at least this many ticks, the peer is presumed-dropped and reactive empty-fill activates before the transport-level DisconnectTimeout. 0 disables. Safe range 10~80 |
-| MinStallAbortTicks | 600 | ticks | (P2P) Chain-stall watchdog threshold (peer-local). Aborts the match via `AbortMatch(AbortReason.ChainStallTimeout)` when `CurrentTick - LastVerifiedTick` exceeds `max(SessionConfig.ReconnectTimeoutMs / TickIntervalMs + 100, MinStallAbortTicks)`. Default 600 = 30s @ 50ms TickInterval. Guards against `ReconnectTimeoutMs` misconfiguration shorter than recovery floor |
+| EnableErrorCorrection | false | bool | Arms the view-side rollback smoother (default off). Enable selectively in high-latency / multiplayer scenarios. **The flag alone does nothing** — the engine produces deltas only for entities the game marks with `ErrorCorrectionTargetComponent`, and only views on the predicted (CSP) render path apply them. See SimulationConfigGuide §1.1 |
+| InterpolationDelayTicks | 3 | ticks | View-layer snapshot interpolation delay. **Validated range [1, 4]** — `LastVerifiedTick - InterpolationDelayTicks` is the tick the render clock *converges on*, not a value it holds: the clock is additionally capped at `max(0, LastVerifiedTick - 1)` so both interpolation endpoints stay Verified, and a ±10-tick catch-up snap handles large hitches. A clamp-free render needs `frameMs ≤ (delay − 2) × TickIntervalMs`, which is why 1 and 2 clamp at any tick rate and a 16ms tick needs 4. Fixed value — no dynamic adjustment. See SimulationConfigGuide §1 |
+| QuorumMissDropTicks | 20 | ticks | (P2P) Quorum-miss watchdog threshold. If a remote peer's input is missing at `_lastVerifiedTick + 1` for at least this many ticks, and no command of that peer has reached the host for max(this threshold, `MaxRollbackTicks` − 5) host ticks (45 with the default settings), the peer is presumed-dropped before the transport-level DisconnectTimeout: the host fills the ticks from the stall tick to its current tick with what every peer predicted there — the peer's newest continuous command, its one-shot part cleared, up to `MaxRollbackTicks` + 1 ticks past it, then empty commands — and reactive empty-fill activates. A peer whose commands still arrive runs on as a late one. A presumed-dropped peer's command on a tick the host stood in for with an unsealed empty command releases it, as one at or past the stall tick does. A late joiner is not presumed dropped at a tick before its join tick. 0 disables. Safe range 10~80 |
 | EventDispatchWarnMs | 5 | ms | Warning threshold for OnEvent* handler execution time (dev-diagnostic — see note below). 0 or less = disabled |
 | TickDriftWarnMultiplier | 2 | × | Tick-loop drift warning multiplier (warns if actual interval > TickIntervalMs × multiplier). 0 or less = disabled |
 | StageId | 0 | int | Match stage/content selector, set per-match by the authority and propagated to all peers. 0 = default single stage. The game maps it to stage assets; the engine only carries it |
 | MatchConfigData | null | byte[] | Opaque, game-defined per-match config (game mode / rules / difficulty), set per-match by the authority and propagated. null/empty = none. The engine carries only the bytes — the game owns the codec |
+| ComponentMaxCountOverrides | empty | map | Per-typeId slot-cap overrides for the frame heap, for types whose source you cannot edit (the in-source form is `[KlothoComponent(id, MaxCount = n)]`). **Determinism input** — it changes the heap layout, so it is folded into the layout fingerprint and propagated authority → joining peers. See §7.6 / ECSMemoryOptimization.md |
+| PrunedComponentTypeIds | empty | list | **Denylist** of component typeIds to skip reserving entirely — anything unlisted stays reserved, which is the fail-safe default. `[KlothoCoreComponent]` types are force-excluded, so listing one cannot drop it. Set via `SetRuntimePrunedComponentTypeIds`; authority-owned and wire-propagated. Also a determinism input |
 
-> **Dev-diagnostic build symbols (cross-engine note)**: the core gates many diagnostics — including the `EventDispatchWarnMs` warning — behind `#if DEVELOPMENT_BUILD || UNITY_EDITOR`. Both are **Unity-defined** symbols. On Unity they are active in the Editor / development builds automatically. On **Godot (.NET) and the .NET dedicated server** neither symbol is defined by default, so these diagnostics are **compiled out** — define `DEVELOPMENT_BUILD` in your game `.csproj` (`<DefineConstants>`) to enable them.
+##### Dynamic InputDelay (client-reactive policy)
+
+These drive `DynamicInputDelayPolicy` (§9.6) and are server-authoritative.
+
+| Field | Default | Unit | Description |
+| ---- | ---- | ---- | ---- |
+| ReactiveWindowTicks | 80 | ticks | Sliding window over which non-spawn `CommandRejected(PastTick)` events are counted |
+| ReactiveEscalateThreshold | 3 | count | PastTick rejects within the window that trigger an escalation |
+| ReactiveStep | 4 | ticks | Extra-delay increment applied per escalation |
+| ReactiveMax | 40 | ticks | Ceiling for reactive extra delay. Clamped at `Validate()` to `MaxRollbackTicks / 2` with a warning |
+| ServerPushGraceTicks | 40 | ticks | Both triggers ignore events within this many ticks of the last authoritative `RecommendedExtraDelayUpdate` push, so the reactive path never double-counts against it |
+| ReactiveEscalateCooldownTicks | 80 | ticks | Minimum spacing between rollback-triggered escalations |
+| ReactiveDeEscalateStableTicks | 160 | ticks | Quiet period required before reactive delay is walked back down |
+| RollbackBurstCount | 3 | count | Rollbacks within `RollbackWindowTicks` that trigger an escalation. Primary trigger for P2P guests, which receive no `CommandRejected` |
+| RollbackWindowTicks | 200 | ticks | Sliding window for the rollback-burst trigger |
+
+##### Peer-local diagnostics (never wire-propagated, no effect on determinism)
+
+| Field | Default | Unit | Description |
+| ---- | ---- | ---- | ---- |
+| DiagnosticHistoryTicks | 60 | ticks | Rolling per-tick / per-type state-hash history (`StateHashRing`) dumped on desync detection, so the *first* diverged tick is visible rather than the tick it was noticed. `0` disables — no subscription, zero cost |
+| ComponentMemoryPeakSampling | false | bool | Samples per-component-type live peaks at tick boundaries for the `[Mem]` report, so `MaxCount` can be sized against measurement instead of a guess |
+| SystemPerfMonitoring | false | bool | Arms the per-system elapsed-time / per-tick-allocation monitor. Hard-gated: when off, no `Stopwatch` or GC call runs at all |
+
+> **Dev-diagnostic build symbols (cross-engine note)**: the core gates many diagnostics — including the `EventDispatchWarnMs` warning — behind `#if DEBUG || UNITY_EDITOR` (some behind `#if DEBUG` alone). On **Unity** they are active in the Editor and in development players automatically: every development build defines `DEBUG`. On **Godot (.NET)** the core ships as a prebuilt Release DLL, so these diagnostics are **compiled out in every configuration**; only `KDebug`/`KTrace` calls in your own game code follow your project's defines — `Debug` and `ExportDebug` already define `DEBUG`, so add it to `ExportRelease` only if you want them there. The **.NET dedicated server** builds the core through the `Server~` project references, which do not see your game project's `<DefineConstants>`: build with `-c Debug` to compile the diagnostics in. Avoid `-p:DefineConstants=…` on the command line — it **replaces** `DEBUG`, `TRACE` and each project's own defines instead of adding to them.
 
 #### SessionConfig Defaults
 
 | Field | Default | Unit | Description |
 | ---- | ---- | ---- | ---- |
-| RandomSeed | 0 | int | If 0, auto-generated via `Environment.TickCount` (host) |
+| RandomSeed | 0 | int | Authored request. If 0, the authority generates one **at match start**; any other value is used as-is (negatives included). Never overwritten with the effective seed — read `IKlothoEngine.RandomSeed` for that. |
 | MaxPlayers | 4 | count | Max players in a room |
 | MaxSpectators | 0 | count | Max spectators allowed in the session. Combined with MaxPlayers as the transport-level capacity (`MaxPlayersPerRoom + MaxSpectatorsPerRoom`) for spectator admission. 0 means spectators are not admitted. |
 | MinPlayers | 2 | count | Min players required to start. Range: 1 ≤ MinPlayers ≤ MaxPlayers (clamped at SessionConfigLoader.Load and KlothoSession.Create with a warning log; SD start gate also clamps to MaxPlayersPerRoom at runtime). |
 | AllowLateJoin | true | bool | Whether mid-game join is allowed |
 | ReconnectTimeoutMs | 60000 | ms | Reconnect timeout |
 | ReconnectMaxRetries | 3 | tries | Max reconnect attempts |
+| LateJoinDelaySafety | 2 | ticks | Safety margin added to RTT-based extra-delay computation on Sync / LateJoin / Reconnect. Also used as the standalone fallback when avgRtt is invalid / out of the sane range |
+| RttSanityMaxMs | 240 | ms | Upper bound for accepting avgRtt as a sane measurement. Samples exceeding this fall back to `LateJoinDelaySafety` only |
+| MinStallAbortTicks | 600 | ticks | (P2P) Chain-stall watchdog threshold (peer-local). Aborts the match via `AbortMatch(AbortReason.ChainStallTimeout)` when `CurrentTick - LastVerifiedTick` exceeds `max(SessionConfig.ReconnectTimeoutMs / TickIntervalMs + 100, MinStallAbortTicks)`. Default 600 = 30s @ 50ms TickInterval. Guards against `ReconnectTimeoutMs` misconfiguration shorter than recovery floor |
 | LateJoinDelayTicks | 10 | ticks | Late-join activation delay |
 | ResyncMaxRetries | 3 | tries | Max resync attempts |
 | DesyncThresholdForResync | 3 | count | Desync count that triggers resync |
@@ -305,7 +370,7 @@ Configuration is split into two layers.
 | CountdownDurationMs | 3000 | ms | Game-start countdown length |
 | CatchupMaxTicksPerFrame | 200 | ticks | Max ticks per frame during catchup |
 | AbortGraceMs | 1500 | ms | Post-match grace duration on abort. Time between `OnMatchAborted` fire and `Room.State` transition to `Draining`, giving clients time to display the error dialog and the server side time for abort logging |
-| EndGracePolicy | Continue | enum | Simulation behavior during the post-match grace window. `Continue` keeps the simulation running (input/heartbeat/replay continuity); `Pause` halts tick advancement (`Running` → `Ending`) |
+| EndGracePolicy | Continue | enum | Simulation behavior during the post-match grace window. `Continue` keeps the simulation running (input / heartbeat / replay continuity). `Pause` **also stays in `Running` and keeps advancing ticks** — it does *not* transition to `Ending`; instead the engine auto-injects a per-tick `StopCommand` on the deterministic input stream in place of game input, so characters halt while transport keepalives are preserved. Use it when post-result physics drift or stray events would clutter the result screen |
 | EndGraceMs | 5000 | ms | Post-match grace duration on normal end. Time between `OnMatchEnded` fire and `Room.State` transition to `Draining`, giving clients time to display the result screen and the server side time for any post-processing hook. Range: 0 (immediate drain, debug/integration only) or greater |
 | ClientShutdownGraceMs | 4500 | ms | Client-side grace duration on normal end. Time between `OnMatchEnded` on the client and the client's self-initiated session shutdown, so the result screen plays out before the chain-stall warning storm begins. Must stay below `EndGraceMs` — inversion risks chain-stall warnings |
 | Old-data cleanup threshold | CurrentTick - MaxRollbackTicks - 10 | ticks | Threshold for discarding old data |
@@ -389,10 +454,23 @@ ExecuteTick():
 
 ```
 EcsSimulation.Tick(commands):
-  1. SystemRunner.RunCommandSystems(frame, cmd) — PreUpdate: apply commands
-  2. SystemRunner.RunUpdateSystems(frame)       — Update → PostUpdate → LateUpdate
+  1. for each command: SystemRunner.RunCommandSystems(frame, cmd)   — ICommandSystem
+  2. SystemRunner.RunUpdateSystems(frame):
+       a. SaveAllPreviousTransforms(frame)      — built-in, ahead of the first PreUpdate system
+                                                  (TransformComponent.Previous* for view interpolation)
+       b. ISystem.Update for every registered system
+                                                  — PreUpdate → Update → PostUpdate → LateUpdate,
+                                                    registration order within a phase
+       c. frame.RunCleanupClear()               — built-in, [KlothoCleanup(RemoveComponent)] storages
+       d. frame.RunCleanupDestroy(buffer)       — built-in, [KlothoCleanup(DestroyEntity)] carriers
+                                                  (c/d skipped entirely when nothing declares the attribute)
   3. frame.Tick++
 ```
+
+Both built-in passes live **inside** `RunUpdateSystems`, and the caller's `SaveSnapshot` / `GetStateHash`
+run after `Tick` returns — so the state that is snapshotted and hashed is the **post-cleanup** state, and
+rollback / re-simulation reproduce it exactly. When `SystemPerfMonitoring` is on, each built-in pass gets its
+own report slot (`(builtin) SavePrevTransforms` / `CleanupClear` / `CleanupDestroy`) alongside the per-system rows.
 
 ### 2.7 KlothoSession & Callback Interfaces
 
@@ -430,7 +508,7 @@ KlothoSession.Create(KlothoSessionSetup) → KlothoSession
   AllPlayersReadyChanged : event Action<bool>
 
 KlothoSessionFlow (recommended construction layer)
-  StartHost(simCfg, sessionCfg)                                              → P2P host (sync)
+  StartHost(simCfg, sessionCfg)                                              → P2P host (sync; calls simCfg.Validate() first — an out-of-range config throws here instead of logging and running)
   JoinP2PAsync(transport, host, port, sessionCfg, ct)                        → P2P guest
   JoinServerDrivenAsync(transport, host, port, roomId, sessionCfg, ct)       → SD client
   ReconnectAsync(transport, creds, sessionConfigSeed, ct)                    → cold-start reconnect (creds: PersistedReconnectCredentials)
@@ -495,6 +573,23 @@ SimpleInputPredictor.PredictInput(playerId, tick, previousCommands):
 
 ```
 Real input arrives (OnCommandReceived):
+│
+├─ P2P system command (join, reliable command) stored for the first time after its tick ran
+│  (network arrival or catch-up batch) — it has no prediction to miss:
+│     ├─ tick < last full state tick (a late joiner: the tick its catch-up ended)
+│     │     → already in that full state → not run again
+│     ├─ a late joiner still catching up, or a network arrival past the rollback window
+│     │  (tick < CurrentTick − MaxRollbackTicks) → not run on this peer
+│     └─ else → Rollback(its tick); Synced events of ticks already dispatched are
+│           reported via OnSyncedEventDivergence (Added), not fired
+│  A P2P spectator that stores one for a tick it ran re-runs from that tick when its
+│  confirmed tick next rises, if a snapshot still restores that tick; a host rollback
+│  over ticks already sent to a spectator resends them to it, and the spectator drops
+│  a resent system command other than a join or a reliable one for a tick it confirmed
+│  A P2P peer being caught up also gets the host's system commands as the host issues
+│  them, so it drops a catch-up copy of one other than a join or a reliable one that
+│  matches, one to one, a command it already holds for that tick: it holds as many of
+│  each as the host, a command the host issued more than once in a tick included
 │
 ├─ compare against the predicted input
 ├─ if CommandTypeId mismatch:
@@ -642,28 +737,46 @@ Frame:
   IDataAssetRegistry       AssetRegistry    // global DataAsset lookup (locked after Frame.Add internal layout fixed)
   Action<EntityRef>        OnEntityCreated / OnEntityDestroyed
   int    MaxEntities { get; }               // fixed capacity specified at creation
-  ComponentStorage<T>[] (source-generated, single byte[] heap layout)
+  ComponentStorageFlat<T> per registered type, all backed by ONE byte[] heap
+                                            // layout computed at first use by ComponentStorageRegistry
 
   // entity lifecycle
   EntityRef  CreateEntity()
-  EntityRef  CreateEntity(int prototypeId)  // delegates to Prototypes.Create
+  EntityRef  CreateEntity(int prototypeId)          // delegates to Prototypes.Create
+  EntityRef  CreateEntity<TProto>(in TProto proto)  // typed, registry-free (see §7.7)
   void       DestroyEntity(EntityRef)
 
   // component access
-  ref T          Get<T>(EntityRef)
+  ref T          Get<T>(EntityRef)          // UNCHECKED — absent component indexes sparse[-1]
   ref readonly T GetReadOnly<T>(EntityRef)
   bool           Has<T>(EntityRef)
-  void           Add<T>(EntityRef, T)
+  void           Add<T>(EntityRef, T)       // throws: duplicate / slot cap / singleton already carried
   void           Remove<T>(EntityRef)
+  int            GetLiveCount(int typeId)   // carrier count by typeId, no generic parameter
+
+  // singletons ([KlothoSingletonComponent])
+  ref T          GetSingleton<T>()          // throws when absent
+  ref readonly T GetReadOnlySingleton<T>()
+  bool           TryGetSingleton<T>(out EntityRef carrier)
 
   // queries (ref struct, GC 0)
   Filter<T1..T5>             Filter<T1..T5>()
   FilterWithout<T1..T5, TEx> FilterWithout<T1..T5, TEx>()
 
-  // hash / snapshot
-  ulong  CalculateHash()    // FNV-1a (Tick + EntityCount + ComponentStorages)
-  void   CopyFrom(Frame)    // restore the entire heap with a single Buffer.BlockCopy
+  // built-in transform hook
+  void   RefreshPreviousTransform(EntityRef)  // re-sync Previous* after a post-Add ref-set
+
+  // hash / snapshot / full state
+  ulong  CalculateHash()                      // FNV-1a (Tick + EntityCount + ComponentStorages)
+  ulong  CalculateHash(StateHashBreakdown)    // same value, plus the per-typeId split
+  void   CopyFrom(Frame)                      // restore the entire heap with a single Buffer.BlockCopy
+  void   Clear()                              // zero the heap, reset entities, Tick = 0
+  byte[] SerializeTo() / void DeserializeFrom(byte[])   // full state (resync / late-join / spectator / replay)
 ```
+
+Not copied by `CopyFrom`: `EventRaiser`, `OnEntityCreated` / `OnEntityDestroyed`, the component-signal sink
+and masks (only the executing frame ever has them, so ring slots and the sync-test buffer fire nothing),
+`AssetRegistry` and `Prototypes` (session-wide shared read-only references).
 
 ### 7.2 EntityManager
 
@@ -671,12 +784,17 @@ Frame:
 - Fixed capacity (specified at creation), runtime GC 0
 - `IsAlive(EntityRef)` — verifies Index + Version together to prevent dangling references
 
-### 7.3 ComponentStorage\<T\>
+### 7.3 ComponentStorageFlat\<T\>
 
-- Sparse-set implementation: `_sparse[entityIndex] → denseIndex`, `_dense[denseIndex] → entityIndex`
+A typed *view* over one slice of the frame's single `byte[]` heap — not an owner of arrays.
+
+- Sparse-set implementation: `sparse[entityIndex] → denseIndex`, `dense[denseIndex] → entityIndex`
+- Per-type heap slice: `[ count(4) ][ sparse(maxEntities×4) ][ dense(slotCapacity×4) ][ components(slotCapacity×memSize) ]`
+- `slotCapacity` defaults to `maxEntities`, or the type's `MaxCount` when one is declared (§7.6)
 - `unmanaged` constraint — value types only
-- `Add/Remove/Has` O(1); `Remove` uses swap-with-last to keep the dense array contiguous
+- `Add/Remove/Has` O(1); `Remove` uses swap-with-last to keep the dense array contiguous. `Add` throws on a duplicate and on exceeding `slotCapacity`
 - `DenseSpan` / `DenseToSparse` — ReadOnlySpan-based iteration, GC 0
+- Because every storage lives in the same heap, snapshot / restore is one `Buffer.BlockCopy` and the hash is a fixed-order walk over the same bytes — no per-type allocation on any of the three paths
 
 ### 7.4 System Interfaces
 
@@ -687,12 +805,39 @@ Frame:
 | `IDestroySystem` | `OnDestroy(ref Frame)` | Teardown |
 | `ICommandSystem` | `OnCommand(ref Frame, ICommand)` | Command handling |
 | `ISyncEventSystem` | `EmitSyncEvents(ref Frame)` | Emit sync events when a verified tick is finalized |
-| `IEntityCreatedSystem` | `OnEntityCreated(ref Frame, EntityRef)` | Entity-created callback |
-| `IEntityDestroyedSystem` | `OnEntityDestroyed(ref Frame, EntityRef)` | Entity-destroyed callback |
-| `ISignalOnComponentAdded<T>` | `OnAdded(ref Frame, EntityRef, ref T)` | Component-added signal |
-| `ISignalOnComponentRemoved<T>` | `OnRemoved(ref Frame, EntityRef, T)` | Component-removed signal |
+| `IEntityCreatedSystem` | `OnEntityCreated(ref Frame, EntityRef)` | Fires from bare `CreateEntity()`, **before** any component is added (both the registry and typed prototype paths) |
+| `IEntityDestroyedSystem` | `OnEntityDestroyed(ref Frame, EntityRef)` | Fires during `DestroyEntity`, **after every component has been removed**. `IsAlive` is still true; `Has<T>` is false and `Get<T>` throws |
+| `ISignalOnComponentAdded<T>` | `OnAdded(ref Frame, EntityRef, ref T)` | Fires **after** the insert, with a `ref` into the storage slot — a listener may adjust what was just added |
+| `ISignalOnComponentRemoved<T>` | `OnRemoved(ref Frame, EntityRef, T)` | Fires **before** the removal, **by value**. Also fires per component on `DestroyEntity` (ascending typeId) and per carrying entity on a `[KlothoCleanup]` clear |
+| `ISnapshotParticipant` | `GetSnapshotSize` / `SaveSnapshot` / `RestoreSnapshot` | For deterministic state a system owns *outside* components; captured and restored alongside the frame by the ring buffer |
 
-**SystemPhase**: `PreUpdate → Update → PostUpdate → LateUpdate` (phase specified at AddSystem; auto-sorted)
+**SystemPhase**: `PreUpdate → Update → PostUpdate → LateUpdate` (phase specified at AddSystem; auto-sorted).
+`AddSystem(system, phase, group)` takes an optional group label — a **perf-report** label only: never a sort
+key, never written to the frame or the wire, and deliberately not folded into the layout fingerprint, so peers
+that label their systems differently still play together.
+
+#### Component signals — the invariants
+
+1. **They are not events.** They fire on every *execution* of a tick, not once per tick — a re-simulating client
+   may execute the same tick many times. A listener that only writes to the frame is reproduced exactly; one that
+   accumulates *outside* the frame over-counts. Frame-external one-shots belong in `ISyncEventSystem`.
+2. **A listener must not add or remove components.** `OnAdded` holds a `ref` into a storage slot, and a
+   same-type removal swap-backs another entity into it.
+3. **The destroy path interleaves.** Each component is removed immediately after its own `OnRemoved`, in
+   ascending typeId order, so inside a listener only *higher* typeIds are still readable — and by the time
+   `IEntityDestroyedSystem` runs the entity carries nothing.
+4. **The `[KlothoCleanup]` clear fires them too**, per carrying entity in dense order, before the storage is
+   emptied. This is the one place the cost is visible: a cleanup type nobody listens to is emptied with a single
+   dispatch call (O(sparse)), one with a listener is walked entity by entity (O(n)).
+5. **A throwing listener propagates** — nothing catches a tick exception, so it ends the match.
+
+A per-typeId mask gates the dispatch, so a project that registers no listener pays one field read per
+`Frame.Add`. Once a type *has* a listener, each `Add` of it walks the system list to find the implementers.
+
+`ISignal` / `SignalInvoker<TSignal>` / `SystemRunner.Signal<TSignal>` is a **separate** mechanism — a general
+broadcast to systems implementing a game-defined `ISignal`-derived interface. The two component-signal
+interfaces deliberately do *not* derive from `ISignal`, so `Signal<TSignal>` cannot dispatch them; and its
+invoker delegate allocates per call, which rules it out for per-tick paths.
 
 ### 7.5 EcsSimulation
 
@@ -704,9 +849,11 @@ new EcsSimulation(
     int maxEntities,
     int maxRollbackTicks = 10,
     int deltaTimeMs = 50,
-    ILogger logger = null,
-    IDataAssetRegistryBuilder registryBuilder = null,
-    IDataAssetRegistry assetRegistry = null);
+    IKLogger logger = null,
+    IDataAssetRegistryBuilder registryBuilder = null,   // mutually exclusive with assetRegistry
+    IDataAssetRegistry assetRegistry = null,
+    IReadOnlyDictionary<int, int> maxCountOverrides = null,      // per-typeId slot caps (§2.2)
+    IReadOnlyCollection<int> prunedComponentTypeIds = null);     // denylist (§2.2)
 
 // internal state
 EcsSimulation:
@@ -719,6 +866,17 @@ EcsSimulation:
   void   Rollback(int targetTick)
   long   GetStateHash()
   void   SaveSnapshot()          // calls FrameRingBuffer.SaveFrame
+  void   AddSystem(object system, SystemPhase phase, string group = null)
+  void   LockAssetRegistry()     // freezes the DataAssets; called for you on every engine path
+
+  // registered-system lookup (T : class) — lets a callback boundary reach a system's
+  // secondary interface without a process-wide static
+  T      GetSystem<T>()  /  bool TryGetSystem<T>(out T)  /  int GetSystems<T>(List<T>)
+
+  // diagnostics (peer-local, opt-in — see §2.2)
+  void   LogComponentHashes(...) / LogStateBreakdown(...) / LogStaticFingerprint(...)
+  void   SetHashHistoryCapacity(int) / RecordHashHistory(int) / FlushHashHistory(logger, dumpTick)
+  void   EnableSystemPerfMonitor(int warmupExecutions = 0)  /  string AppendSystemPerfLog()
 ```
 
 When attached to the engine:
@@ -727,20 +885,41 @@ When attached to the engine:
 KlothoEngine.Initialize(
     ISimulation simulation,
     IKlothoNetworkService networkService,
-    ILogger logger,
+    IKLogger logger,
     ISimulationCallbacks simulationCallbacks,
     IViewCallbacks viewCallbacks = null);
 ```
 
-### 7.6 [KlothoComponent(typeId)] Attribute
+### 7.6 Component Attributes
 
 ```csharp
-[KlothoComponent(100)]
-public struct PlayerComponent : IComponent { ... }
+[KlothoComponent(100)]                          // 1–99 framework-reserved; 100+ (UserMinId) for games
+[StructLayout(LayoutKind.Sequential, Pack = 4)] // REQUIRED — omitting it is a compile error
+public partial struct PlayerComponent : IComponent { ... }   // `partial` also required
 ```
 
-- `typeId` 1–99: reserved for the framework; 100+: for game developers
-- The source generator emits `Frame.Components.g.cs` (InitComponentStorages, CopyComponentStorages, etc.)
+| Attribute | Effect |
+| ---- | ---- |
+| `[KlothoComponent(typeId)]` | Registers the type. `typeId` is the discriminator `CalculateHash` walks in ascending order — **never renumber a shipped id**; it is a hash-and-wire break. The id plane is independent of `[KlothoSerializable]` and `[KlothoDataAsset]` |
+| `MaxCount = n` *(named arg)* | Caps the type's reserved slots at `min(n, maxEntities)` instead of one per entity. Exceeding it throws rather than growing. Ignored on a singleton (`KLSG_ECS006`, warning) |
+| `[KlothoSingletonComponent]` | At most one carrier per frame; `Frame.Add<T>` throws on a second. Read via `GetSingleton` / `GetReadOnlySingleton` / `TryGetSingleton` |
+| `[KlothoCleanup(CleanupMode)]` | One-tick lifetime. `RemoveComponent` empties the storage via the type-erased clear dispatch (O(sparse), no iteration); `DestroyEntity` destroys the carrier (pre-allocated buffer, `IsAlive`-guarded, so two markers destroy once). Both passes run at §2.6 step 2c/2d |
+| `[KlothoCoreComponent]` | Engine-essential: force-excluded from the pruning denylist. Orthogonal to lifetime — combining it with `[KlothoCleanup]` is `KLSG_ECS007` (warning) |
+
+**Determinism inputs.** `maxEntities`, the sorted typeId set, type names, each type's slot capacity
+(`MaxCount`) and each type's `CleanupMode` are folded into the **layout fingerprint** that peers exchange
+before the first tick (§9.4). Two builds that disagree about any of them are refused at the ready exchange
+rather than diverging from tick 0.
+
+**What the generator emits.** One `{TypeName}.g.cs` per component, containing the type's
+`Serialize` / `Deserialize` / `GetSerializedSize` / `GetHash` bodies and a `TYPE_ID` constant, plus a
+`ComponentStorageRegistry.Register<T>(TYPE_ID, isSingleton:/maxCount:/core:/cleanup:)` call carrying the
+attribute metadata. The heap layout itself is **not** generated — `ComponentStorageRegistry` computes it at
+runtime from the registered set, which is why adding an assembly changes the layout fingerprint.
+
+Analyzer rules on these attributes: `KLOTHO_STRUCT_LAYOUT_MISSING` (error) · `KLSG_ECS006` (MaxCount on a
+singleton, warning) · `KLSG_ECS007` (cleanup on a core component, warning) · `KLSG_ECS008` (`DestroyEntity`
+on a singleton, error) · `KLSG_ECS009` (undefined `CleanupMode` value, error).
 
 ### 7.7 Entity Prototype System
 
@@ -769,9 +948,15 @@ public class EntityPrototypeRegistry
 
 ```csharp
 Frame:
-  EntityPrototypeRegistry Prototypes   // registry (not part of CopyFrom — rollback-safe)
-  EntityRef CreateEntity(int prototypeId)  // overload: delegates to Prototypes.Create
+  EntityPrototypeRegistry Prototypes            // registry (not part of CopyFrom — rollback-safe)
+  EntityRef CreateEntity(int prototypeId)       // registry lookup; delegates to Prototypes.Create
+  EntityRef CreateEntity<TProto>(in TProto p)   // typed: no registration, no dictionary lookup,
+                                                // and the prototype instance carries per-spawn data
 ```
+
+Both paths call bare `CreateEntity()` first and then `Apply`, so `OnEntityCreated` fires **before** any
+component is added either way. Use the typed overload when the spawn needs parameters — it avoids the
+"create, then `ref`-set, then `RefreshPreviousTransform`" sequence entirely (§7.1).
 
 #### Usage
 
@@ -991,20 +1176,20 @@ INetworkTransport:
 | RoomHandshake | 1 | Handshake for multi-room server routing |
 | JoinRoom | 10 | Join a room |
 | LeaveRoom | 11 | Leave a room |
-| PlayerReady | 12 | Player ready state |
-| GameStart | 13 | Game start + config delivery |
+| PlayerReady | 12 | Player ready state. Also carries the two **setup fingerprints** (`LayoutFingerprint`, `EnvironmentFingerprint`, appended after the original fields) — the host relays every ready it accepts with its fingerprints unchanged, so every peer ends up comparing against every other and a cold-start match that never delivers a FullState is still checked (§9.4.4). The authority — the server-driven server, and the peer-to-peer host for a ready it receives from a guest — takes the ready's `PlayerId` from the peer that sent it, not from the message; a ready from a peer bound to no player is dropped. Once the match has started, the authority checks a ready's fingerprints and drops it — it changes no player, is not relayed and does not start the match again |
+| GameStart | 13 | Game start + config delivery. Host → guest only: a peer-to-peer host ignores one it receives |
 | PlayerJoin | 14 | Player-join notification. Carries the optional lobby `Ticket` (opaque base64url credential) and an unverified `ClaimedDisplayName` (no-lobby nickname) — see Player Identity Handoff (§9.6) |
 | JoinReject | 15 | Room-join rejection. `Reason` is a wire byte: room codes 1~5, identity codes 6~11 — distinct from the client-local `JoinFailReason` enum (mapped by `FromJoinReject`); see §9.6 |
 | **Command** | | |
-| Command | 20 | Player input command |
+| Command | 20 | Player input command. A peer-to-peer host drops a guest's command for a tick more than `MaxRollbackTicks + MaxRollbackTicks/2 + InputDelayTicks + KlothoNetworkService.FutureInputSlackTicks` (256 by default) `+ SessionConfig.LateJoinDelayTicks` (10 by default) past its current tick — not stored, not relayed, the guest stays connected — and disconnects a guest that sends more than `KlothoNetworkService.MaxReliableCommandsPerTick` (64 by default) reliable commands for one tick (a sender moves a reliable command that finds its tick full to the next tick). It drops, without relaying, a reliable command whose sequence number it has already seen, and a reliable command for a tick below the highest tick of a command it already took from that guest — counted, logged once per guest, the guest stays connected. A guest the host disconnects for a command (malformed, in another player's name, authority-only, or past the reliable cap) is logged and disconnected once, and its later commands are ignored until the disconnect arrives |
 | CommandAck | 21 | Command receipt ack |
 | CommandRequest | 22 | Re-request a missing command |
-| ReliableCommandSubmit | 23 | Reliable command submit (`IReliableCommand`) — client→authority, tick-less; the authority assigns the execution tick. ServerDriven path; P2P uses the legacy path (see API §3.4) |
+| ReliableCommandSubmit | 23 | Reliable command submit (`IReliableCommand`) — client→authority, tick-less; the authority assigns the execution tick. ServerDriven path; P2P uses the legacy path (see API §3.4). The server holds at most `ServerNetworkService.MaxPendingReliableCommands` (64 by default) pending per player and disconnects a peer that sends past it; a player who leaves before the match runs leaves no pending command or sequence to the next player given its id. Only an `IReliableCommand` is accepted: a peer that submits any other kind of command is disconnected. The server places a player's commands so that the ones sharing a tick sort in sequence order — a command that would sort before the one placed last waits for the next tick — so they run in the order the player issued them |
 | **Sync** | | |
-| SyncHash | 30 | State-hash sync verification |
+| SyncHash | 30 | State-hash sync verification. A peer-to-peer host keeps a guest's hash only for the sender's own player, and drops one for a tick past the future window of `Command` |
 | SyncHashAck | 31 | SyncHash receipt ack |
-| FullState | 32 | Full state transmission |
-| FullStateRequest | 33 | Request full state |
+| FullState | 32 | Full state transmission. It also carries `NewestHeldTick` (appended after the original fields). A peer-to-peer host's answer to a player — late join, reconnect or resync — carries the newest tick past the host's last verified tick at which it holds the receiving player's command, or that verified tick when it holds none; an unsealed empty command does not count, since a real input of that player replaces it. A reconnect, within the session or by an app restarted to reconnect, and a resync read it: the peer, whose inputs the full state clears, goes on after that tick — it puts no input where the host already holds one and sends again what never reached the host after that tick. An app restarted to reconnect has nothing to send again: the empty commands it sends as its catch-up ends start after that tick, and never below its current tick. A spectator's answer and the corrective-reset broadcast carry `Tick - 1`, the server-driven server sends 0, and nothing reads those |
+| FullStateRequest | 33 | Request full state. The authority answers each peer, a spectator included, at most once every 2 seconds |
 | **Connection** | | |
 | Ping | 40 | Latency measurement |
 | Pong | 41 | Ping response |
@@ -1020,11 +1205,15 @@ INetworkTransport:
 | SpectatorLeave | 63 | Spectator leave |
 | **Reconnect / Late Join** | | |
 | ReconnectRequest | 70 | Reconnect request |
-| ReconnectAccept | 71 | Reconnect accept |
+| ReconnectAccept | 71 | Reconnect accept. It also carries `JoinTick` (appended after the original fields): a peer-to-peer host sends the join tick of a late joiner, and `int.MinValue` for a player that joined at the start; the server-driven server sends `int.MinValue`. An app restarted to reconnect reads it (Reconnect Protocol, Cold start) |
 | ReconnectReject | 72 | Reconnect reject |
 | LateJoinAccept | 73 | Late-join accept |
 | RecommendedExtraDelayUpdate | 74 | Dynamic InputDelay push (server → client) when smoothed RTT change crosses the asymmetric UP/DOWN threshold. Seed value also carried inline on SyncComplete / LateJoinAccept / ReconnectAccept |
 | LateJoinNotification | 75 | Host (P2P) / server (SD) → existing peers and spectators when a late-joiner is admitted. Recipients update their player list (`OnPlayerJoined` / `PlayerCount`) so mid-match joins propagate without a poll. Forged-sender guards: P2P rejects when `IsHost` is true; SD rejects when `peerId != 0`. Idempotent — duplicate notifications for the same player are dropped against the local roster |
+| ResyncFailureReport | 76 | Guest → host: a resync attempt failed. Feeds the recovery ladder's rung-3 corrective-reset attempt budget (`CorrectiveResetMaxAttempts`). A peer-to-peer host drops a report naming a player other than the sender's |
+| MatchAbort | 77 | Host → guests: corrective resets are exhausted (rung 4). Broadcast when `AutoAbortOnRecoveryExhausted` is true, paired with a local `AbortReason.StateDivergence` |
+| PlayerStateNotification | 78 | In-game roster change — host (P2P) → existing guests on a confirmed disconnect / reconnect / leave, so guests exclude a departed peer from the timing vote |
+| PlayerJoinNotification | 79 | Pre-game (lobby) roster add — host (P2P) / server (SD) → existing peers when a player completes the normal-join handshake, so every peer's roster is consistent before StartGame |
 | **Server-Driven Mode** | | |
 | ClientInput | 80 | Client → server input |
 | VerifiedState | 81 | Server → client verified state |
@@ -1033,11 +1222,17 @@ INetworkTransport:
 | PlayerBootstrapReady | 84 | Client → server: bootstrap completed (player ready) — bootstrap handshake |
 | BootstrapBegin | 85 | Server → client: open bootstrap window (FirstTick, TickStartTimeMs) |
 | CommandRejected | 86 | Server → client unicast on input rejection (tick, cmdTypeId, RejectionReason). Surfaces as engine `OnCommandRejected` (§2.3) on the originating client |
+| PlayerLeaveNotification | 87 | Pre-game (lobby) roster removal — the counterpart of `PlayerJoinNotification` for a player leaving before StartGame (in-game leave uses `PlayerStateNotification`) |
 | **Config Layer** | | |
 | SimulationConfig | 90 | Simulation-parameter payload |
 | PlayerConfig | 91 | Per-player config payload |
+| ReactiveExtraDelayReport | 92 | Client → authority report of the client's *effective* extra delay (baseline + reactive), so the authority folds the client's reactive correction into its authoritative baseline. SD: client → server; P2P: guest → host (star topology, peerId 0) |
+| **Catch-up** | | |
+| CatchupComplete | 96 | Guest → host (peer-to-peer): the guest's catch-up has ended. Carries `PlayerId` and `FirstOwnTick`, the first tick of the guest's own commands. A late joiner and an app restarted to reconnect send it as their catch-up ends; a guest that reconnects within the session sends it once the update that applied the full state has taken in the messages that came with it, and a guest that resyncs sends it when it applies the full state. The host keeps the guest's catch-up going until it arrives (Late Join Protocol). A peer-to-peer host drops one naming another player than the sender's, or from a peer it runs no catch-up for |
 | **User-Defined Reservation** | | |
 | UserDefined_Start | 200 | Values beyond this can be cast and used freely by sample/game code (prevents inverting Runtime enum dependency direction) |
+
+A peer-to-peer host drops any of the fourteen types only a host sends — `SyncRequest`, `SyncComplete`, `RecommendedExtraDelayUpdate`, `GameStart`, `MatchAbort`, `PlayerJoinNotification`, `PlayerLeaveNotification`, `PlayerStateNotification`, `LateJoinNotification`, `FullState`, `ReconnectAccept`, `ReconnectReject`, `LateJoinAccept` and `SpectatorInput` — when it receives one: it came from a guest, and the guest stays connected. A guest's `SyncHash` and `ResyncFailureReport` count only for the sender's own player; one naming another player, or from a peer that is not a player, is dropped. A guest's `CatchupComplete` counts only for the sender's own player and only while the host runs a catch-up for that peer; any other is dropped. The host logs the first drop from each peer.
 
 ### 9.3 Message Serialization
 
@@ -1099,8 +1294,33 @@ Every SyncCheckInterval (20 ticks):
 ├─ _localHashes[tick] = hash
 ├─ broadcast SyncHashMessage (Unreliable)
 ├─ on remote-hash receipt, compare
-└─ on mismatch → raise OnDesyncDetected(localHash, remoteHash)
+└─ on mismatch → veto the tick as a rollback anchor; 8 ticks later, compare the tick's hashes again
+   └─ still different → raise OnDesyncDetected(localHash, remoteHash)
 ```
+
+**Confirming a mismatch (P2P).** A rollback that crosses a check tick runs it again and sends its hash again: a peer
+that took a late input or command for a tick before the check tick sends a hash that differs from the one it sent
+first, and a peer that compares the older hash with its own sees a mismatch the newer one puts right. A mismatch is
+therefore held for `SyncHashMismatchConfirmTicks` (8) ticks of the local clock and compared again against the latest
+hashes both sides stored for the tick; only one that still differs is reported — the `[Desync][Diag]`
+classification line, `OnDesyncDetected` and the recovery ladder. The tick is vetoed as a rollback anchor when the
+mismatch is first seen, so a held mismatch never lets a later match move the anchor past it. A full state that is
+applied drops the mismatches held for the state it replaces. A host that serves a player a full state for tick T,
+and a guest that applies a resync for tick T, no longer compare that player's, or the host's, hashes for ticks
+before T: the state replaces them.
+
+**Localizing a mismatch.** The single 64-bit value says *that* peers diverged, not *what* or *when*.
+Two peer-local aids narrow it down (both configured in §2.2, both off-by-default-free):
+
+- **`StateHashBreakdown`** — the per-component-type split of the same fold, so a mismatch names the component
+  type. `LogComponentHashes` dumps `count` + `hash` per typeId in ascending order; diffing a client log against
+  the server's at the suspect tick identifies the type without a debugger.
+- **`StateHashRing`** — a rolling window of per-tick, per-type hashes (`DiagnosticHistoryTicks`, default 60)
+  recorded as the match runs and dumped by `FlushHashHistory(logger, dumpTick)` on detection, so the **first**
+  diverged tick is visible rather than the tick the check happened to notice.
+
+Read the two **fingerprints** (§9.4.4) before either of these: a component-registry difference diverges from
+tick 0, which makes every per-component number a symptom rather than a cause.
 
 ### 9.4.1 Hash Gate (post-`ApplyFullState`)
 
@@ -1131,6 +1351,14 @@ ApplyFullState (ApplyReason.CorrectiveReset):
 
 The cooldown (`CorrectiveResetCooldownMs`, default 5000ms) prevents broadcast storms under persistent divergence. Guests receive `FullStateKind.CorrectiveReset` via `OnFullStateReceived` and apply with `ApplyReason.CorrectiveReset` (retreat allowed). `OnMatchReset` only fires when the post-restore hash matches the broadcast hash — on mismatch, the mid-match desync pipeline retries.
 
+A corrective reset keeps every peer's inputs at the reset tick and later and drops only those before it — each is the peer's own or one the host holds and relays, so the peers keep agreeing — and a catch-up or a spectator the host is already serving resumes at the reset tick. Every other full state clears the receiver's input buffer, and the catch-up that follows it brings back what the host holds.
+
+A peer that applies a full state — a corrective reset, a resync (a guest that reconnects within a session applies one), a late join or a cold reconnect — rebuilds its roster, the players whose inputs it waits for and predicts, from the state it restored: the players that have an engine-owned `SessionParticipantComponent` slot in it and that the session still lists. A join the peer had not run is then in its roster and a player that left while it was away is not. A late joiner is in no roster before its join tick, its own included, and comes in when the join runs; so is another late joiner still waiting for its join tick. The roster for the join tick itself already holds it: every peer, a spectator too, waits for and predicts its command at that tick as at any later one. This reads an `EcsSimulation`; with any other `ISimulation` the roster stays as it was. With any `ISimulation`, no peer takes a late joiner's command for a tick before its join tick, whoever sent it and whenever it arrives, and no peer waits for or predicts the late joiner at such a tick: a peer goes by the join tick once it holds the join, and the late joiner itself, until then, by its command floor. The late joiner sends nothing for a tick before its join tick — its inputs go to the join tick at the earliest, and the empty commands it sends as its catch-up ends, and those it sends when nothing was pressed, start there. A rollback restores the roster the snapshot it goes back to holds, less a player the session no longer lists: a leave is not tied to a tick, and a rollback to a tick before it does not wait for that player again. Running a join leaves out a player the session no longer lists, so a late joiner that left before its join tick stays out of every roster, in a rollback too.
+
+A peer-to-peer guest that applies a full state mid-match — a corrective reset, or a resync, a reconnect within the session included — restarts at the state's tick while the host has moved on by the guest's link and by the frames the guest took to apply it. Its inputs would then reach the others after they had run those ticks, and the host and every other peer would roll back every frame to the end of the match. For up to 160 tick intervals after the state (4 s at the default 25 ms) the guest runs one tick more per tick interval, at most one a frame, while time sync reads it as behind: after 40 intervals it estimates its lag from the advantage samples taken since, runs half of it, clears the samples and estimates again, and it stops when it reads less than a tick behind. The window counts the frames' delta time, not their number, so it lasts as long and catches up as fast at any frame rate; a frame of several intervals still runs one extra tick. The extra tick does not go through the frame accumulator, and the window counts the time before the accumulator's clamp, so a Debug build, which clamps the accumulator, runs it as a Release build does. The host's own reset, a late join and an app restarted to reconnect open no such window — their catch-up ends with its marker and its prefill. In a match of four peers the estimate reads the guest's own link as part of the gap, and the guest stays about its link behind the host; its inputs still reach the others in time while its extra delay covers the link's round trip.
+
+After a corrective reset a peer ignores the remote sync hashes of the ticks a hash from before the reset can be for: on the host up to the tick before the reset tick or the last tick it had sent its own input for, whichever is later, and on a guest up to the tick before the reset tick. A guest the reset moved back sends its first non-empty input for the tick after the last one it had sent an input for, a tick no peer holds an input of that guest for yet.
+
 ### 9.4.3 Chain Stall Watchdog (peer-local)
 
 ```text
@@ -1138,12 +1366,51 @@ Every Update():
 └─ CheckChainStallTimeout():
      ├─ if (Phase != Playing || engine ended) return
      ├─ lag = CurrentTick - LastVerifiedTick
-     ├─ threshold = max(SessionConfig.ReconnectTimeoutMs / TickIntervalMs + 100, SimulationConfig.MinStallAbortTicks)
+     ├─ threshold = max(SessionConfig.ReconnectTimeoutMs / TickIntervalMs + 100, SessionConfig.MinStallAbortTicks)
      ├─ if (lag < threshold) return
      └─ AbortMatch(AbortReason.ChainStallTimeout) → state = Aborted, OnMatchAborted raised
 ```
 
 Both host and guest peers run the watchdog locally — either can self-abort when its verified chain stalls past the threshold. Distinct from `Finished` so abort-handling UI (replay save / score aggregation) can branch via `KlothoStateExtensions.IsEnded()`.
+
+### 9.4.4 Setup Fingerprints (pre-first-tick build check)
+
+The desync pipeline above catches divergence *after* it happens. Two fingerprints catch the most common cause
+*before* the first tick, on the one pre-game message every peer sends.
+
+| Fingerprint | Folds | Severity |
+| ---- | ---- | ---- |
+| **Layout** | `maxEntities`, the sorted registered typeId set, type names, per-type slot capacity (`MaxCount`) and per-type `CleanupMode` | **Fatal.** The registered type set is state-hash input, so the peers would diverge from tick 0 |
+| **Environment** | static colliders XOR navmesh XOR the game's own slot (`IGameFingerprintSource`); registry deliberately excluded so the two halves stay orthogonal | **Warning.** Outside the state hash, and runtime rebakes move it legitimately — compared only before the match runs |
+
+```text
+PlayerReady (own fields + LayoutFingerprint + EnvironmentFingerprint)
+└─ receiver: KlothoEngine.CheckReadyFingerprints(playerId, remoteLayout, remoteEnv, compareEnvironment)
+     └─ ReadyFingerprintVerdict.LayoutMismatch and !AllowLayoutMismatch:
+          ├─ transport control (dedicated server / P2P host) → disconnect with
+          │                                                    JoinFailReason.LayoutMismatch (wire code 12)
+          └─ no transport control (guest / spectator)        → AbortMatch(AbortReason.LayoutMismatch)
+```
+
+- `0` is the "not provided" sentinel on both fields, and a difference counts only when **both** sides supplied
+  a value — so an unwired or older peer is never refused on this path.
+- The **server-driven client compares nothing**: the server relays other clients' readies, so this client holds
+  *their* fingerprints and never the server's (the server has no local player and sends no ready). Comparing
+  client-to-client would either stay silent when both differ from the server but agree with each other, or make
+  both report without either knowing which matches the authority. The server is the judge; the client learns its
+  verdict from the reject reason or the initial FullState comparison.
+- A **spectator** sends no ready but receives every player's, so it gets the layout check for free.
+- The refusal message names both sanctioned fixes: load the same assembly set on both sides (the usual cause is
+  an Editor session registering Editor-only test-assembly components against a player / server build), or prune
+  the difference via `SetRuntimePrunedComponentTypeIds` — an **authority-side** action, since the prune set is
+  host/server authoritative. When the type *counts* agree the difference is component metadata rather than the
+  type set, and the message says so by printing `cleanup=` next to `types=`.
+- `KlothoSessionSetup.AllowLayoutMismatch` / `SpectatorSessionSetup.AllowLayoutMismatch` (default `false`)
+  downgrade the refusal to a log for development. Deliberately on the setup and not in `ISimulationConfig`: a
+  guest runs the config it received over the wire, so a config-borne flag would read its default on exactly the
+  peer that needs it off.
+- The combined value the FullState path has always carried is still `layout ^ environment`, bit for bit, with the
+  `0 → 1` sentinel normalization in exactly one place — splitting the fold changed no wire value.
 
 ### 9.5 IKlothoNetworkService Events
 
@@ -1158,7 +1425,7 @@ Both host and guest peers run the watchdog locally — either can self-abort whe
 | OnFrameAdvantageReceived | `Action<int, int>` | Remote frame-advantage received (peerId, advantageTicks) |
 | OnLocalPlayerIdAssigned | `Action<int>` | Local player ID assignment completed |
 | OnFullStateRequested | `Action<int, int>` | Full-state request received (peerId, requestTick) |
-| OnFullStateReceived | `Action<int, byte[], long, FullStateKind>` | Full state received (tick, data, hash, kind). `kind` distinguishes `Unicast` (resync / late-join reply), `CorrectiveReset` (P2P host-broadcast on hash divergence), `InitialState` (SD session-start broadcast) |
+| OnFullStateReceived | `Action<int, byte[], long, FullStateKind>` | Full state received (tick, data, hash, kind). `kind` distinguishes `Unicast` (resync / late-join reply), `CorrectiveReset` (P2P host-broadcast on hash divergence), `InitialState` (the authority's tick-0 bootstrap broadcast — SD server or P2P host). A peer that was present at game start built the identical tick-0 state itself and drops the `InitialState` copy quietly, without counting it as an anomaly; the two hashes are compared on the way past, and a mismatch is reported as an error because it means the peers diverged before the first tick. Late joiners, which need the payload, are unaffected |
 | OnPlayerDisconnected | `Action<IPlayerInfo>` | Player disconnected (awaiting reconnect) |
 | OnPlayerReconnected | `Action<IPlayerInfo>` | Player reconnected (Host) |
 | OnReconnecting | `Action` | Reconnect in progress (Guest) |
@@ -1190,18 +1457,26 @@ Every SPECTATOR_INPUT_INTERVAL ticks:
 - `engine.StartSpectator(SpectatorStartInfo)` — start the engine in spectator mode
 - `engine.IsSpectatorMode` — whether spectator mode is active (prediction/rollback disabled)
 - Capacity gate — spectator admission is bounded by `SessionConfig.MaxSpectators`, exposed at the network layer as `ServerNetworkService.MaxSpectatorsPerRoom`. The transport listen capacity is `MaxPlayersPerRoom + MaxSpectatorsPerRoom`, and `RoomRouter` keeps the player capacity gate independent of the spectator slots.
+- Batch order (peer-to-peer) — the same `SpectatorInput` batch also carries the catch-up of a late joiner, a reconnected player and a resynced player. Within a tick the host writes each player's reliable commands in sequence order, because a receiver drops a reliable command whose sequence number is not above the last one it took from that player. The receiver sorts the tick's commands again before running them, so the order they run in is unchanged.
+- Catch-up range (peer-to-peer) — a peer that takes a full state holds none of the commands the host has already sent out for the ticks after it. A resynced player gets every tick the host holds a command for, verified or not, in one batch right behind the full state, and then the verified ticks up to the host's own input lead. A reconnected player and a late joiner get verified ticks only, through the newest tick the host held a command for when it served the full state — and never short of the join tick for a late joiner.
 
 #### Reconnect Protocol
 
 A player disconnected during Playing can reconnect.
 
 ```
-Guest ──► ReconnectRequest(70)
+Guest ──► ReconnectRequest(70) [SessionMagic, PlayerId, DeviceId, ReconnectToken]
 Host  ──► ReconnectAccept(71) + FullState
        or ReconnectReject(72) (timeout / session expired)
 ```
 
-While awaiting reconnect, the host fills that player's input with empty commands (`OnDisconnectedInputNeeded`).
+While awaiting reconnect, the host fills that player's input with empty commands (`OnDisconnectedInputNeeded`). A peer-to-peer host also fills, in the frame it learns of the drop, the player's slots still empty below its current tick — commands sent before the link failed for ticks the host had passed on a prediction of the player — and seals them, so a late arrival does not replace one on a single peer. A late joiner is filled from its join tick on.
+
+- Reconnect token — the authority (the server-driven server or the peer-to-peer host) gives each player a random 64-bit token when the player joins, in `SyncComplete` (52) or `LateJoinAccept` (73), and sends it only to that player's connection; no roster, notification or relay carries it. The token stays the same for the rest of the match, across reconnects, and is dropped when the room closes. A player id given again before the match gets a new token.
+- Checks, in order — the session magic (`InvalidMagic`), the named player's token, the disconnected slot, the reconnect window (`TimedOut`) and a bound device id (`DeviceMismatch`). A request without the named player's token is refused as `InvalidPlayer` whatever state that player is in, and changes nothing. The authority logs one warning for it, without the token value. A request past the window, refused as `TimedOut`, leaves the player to the authority's timeout check: the player leaves the room in that frame (`Left`), as a disconnected player past the window does when no request comes.
+- Cold start — `PersistedReconnectCredentials.ReconnectToken` carries the token and `KlothoConnection.Reconnect` presents it. `ConnectionResult.ReconnectToken` holds it after a join, a late join or a reconnect. A late joiner's app restarted to reconnect takes its join tick from the accept (`ReconnectPayload.JoinTick`, peer-to-peer) and holds it as the late join does: as its command floor and as its own join tick, so before its join tick it sends nothing and takes none of its own commands.
+- Waiting for the fill (peer-to-peer) — a request that passes the checks before the host has filled the player's input even once, because the drop and the request reached the host in the same poll, waits for the next frame. The fill runs in between and seals the slots the old link left empty, and the request is checked again before it is served: a request whose connection closed meanwhile is dropped, and one past the window is refused. The full state then carries the state those slots give.
+- After the full state (peer-to-peer) — the reconnected guest starts from the state's tick, behind the host, and runs one tick more per tick interval for a while after it, until it reads as level with the host (see the full-state paragraphs in Corrective Reset, §9.4.2).
 
 #### Late Join Protocol
 
@@ -1212,7 +1487,12 @@ Guest ──► JoinRoom(10) → after handshake completes
 Host  ──► FullState(32) + the command stream so far
 Guest: enters CatchingUp state, catches up at up to CatchupMaxTicksPerFrame ticks/frame
 On catchup completion → OnCatchupComplete → IViewCallbacks.OnLateJoinActivated
+Guest ──► CatchupComplete(96) [PlayerId, FirstOwnTick]   (peer-to-peer)
 ```
+
+- Catch-up end (peer-to-peer) — the host keeps a guest's catch-up going, sending it verified inputs and standing in for it with empty commands, until both the catch-up's end tick has gone out and the guest's `CatchupComplete` has arrived. A guest whose loop stopped after it took the full state thus finds the inputs the host verified meanwhile when it runs again, and catches up on them. The guest ends its catch-up when it is within 4 ticks of the newest tick it holds verified inputs for, or when that gap has not reached a new low for 3 frames in a row: a catch-up that cannot outrun the host (`CatchupMaxTicksPerFrame` 1) ends there with the lag it has. A late joiner and an app restarted to reconnect send `CatchupComplete` as their catch-up ends; a guest that reconnects within the session sends it once the update that applied the full state has taken in the messages that came with it, and a guest that resyncs sends it when it applies the full state. The host stands in for a guest that resyncs below its join tick only: the guest sends its own commands from there. A guest that never sends one — a build without it — is caught up until its link drops.
+- First own tick — `FirstOwnTick` is the latest of the guest's current tick, its join tick, and the tick after the newest of its own slots it holds from the host's catch-up. The empty commands it sends as its catch-up ends start there; when its held slots moved it past its current tick and join tick, they run on for its input delay and extra delay from there. A guest that reconnects within the session takes the latest of its current tick, the tick after the newest of its own slots it holds from the catch-up that came with the full state, and the tick after the last command it sent; when those held slots reach its join tick (its current tick plus its input delay and extra delay), the same run of empty commands follows. The host stops standing in for the guest when the marker arrives if `FirstOwnTick` is past the join tick the catch-up was opened with, and otherwise stands in until the catch-up ends. The stand-ins it sends after the catch-up batch never reach the guest, so the guest's empty commands also run up to the newest tick at which it holds another player's command plus a margin — 6 ticks after a late join or for an app restarted to reconnect, 2 after a reconnect within the session. Only commands that leave that end within `MaxRollbackTicks` + 10 ticks of the guest's current tick count — for each other player, the newest tick it holds one at up to there — so a command further ahead does not move it. While the extra delay covers the round trip, the host's stand-ins lie below that tick. A guest that reconnects within the session with `FirstOwnTick` more than `MaxRollbackTicks` + 10 ticks ahead of its current tick, or with no empty command to send, sends its own commands from its current tick. Stand-ins past the guest's empty commands — with an extra delay short of the round trip — still meet its own commands, which replace them on every peer and roll back below the tick it has verified.
+- Stand-ins start at the join tick — the host stands in for a late joiner from its join tick on, also when the late joiner reconnects within the session before it.
 
 #### Server-Driven Mode
 
@@ -1226,6 +1506,30 @@ Server ──► InputAck(82) + VerifiedState(81) [confirmed state/hash included
 - `ServerNetworkService` — server side: input collection, frame verification, state broadcast
 - `ServerDrivenClientService` — client side: input transmission, server-state receipt
 - `Room / RoomManager / RoomRouter` — multi-room: a single server managing multiple independent game sessions
+
+#### Dynamic InputDelay (client-reactive policy)
+
+Non-host sessions attach `DynamicInputDelayPolicy` automatically. It escalates `engine.RecommendedExtraDelay`
+when the authoritative push (`RecommendedExtraDelayUpdate`, 74) has not yet caught up with what the client is
+actually experiencing. Thresholds are server-authoritative (§2.2).
+
+| Trigger | Signal | Notes |
+| ---- | ---- | ---- |
+| **A — PastTick reject window** | non-spawn `CommandRejected(PastTick)` count within `ReactiveWindowTicks` crosses `ReactiveEscalateThreshold` | SD only — a P2P guest receives no `CommandRejected` |
+| **B — rollback burst** | rollback count within `RollbackWindowTicks` reaches `RollbackBurstCount` | the primary trigger for P2P guests |
+
+- Escalation calls `engine.EscalateExtraDelay(ReactiveStep, ReactiveMax)`; `ReactiveMax` is clamped at
+  `SimulationConfig.Validate()` to `MaxRollbackTicks / 2`.
+- **Grace gate**: both triggers ignore events within `ServerPushGraceTicks` of the last authoritative push
+  (tracked via `OnExtraDelayChanged`), so the reactive path never double-counts against it.
+- **Cooldown / de-escalation**: rollback-triggered escalations are spaced by `ReactiveEscalateCooldownTicks`,
+  and the reactive component walks back down after `ReactiveDeEscalateStableTicks` of quiet.
+- The client reports its **effective** delay (baseline + reactive) back with `ReactiveExtraDelayReport` (92) so
+  the authority folds the correction into its own baseline instead of fighting it.
+- Games normally do not subscribe to `OnCommandRejected` / `OnRollbackExecuted` for delay control — only for
+  game-specific responses such as shaping a spawn-command retry.
+- Smoothing input for the authoritative push side: `PlayerRttSmoother` (a 5-sample sliding median per player,
+  ≈5 s) feeds the asymmetric UP/DOWN threshold decision, rate-limited per peer.
 
 #### Player Identity Handoff
 
@@ -1262,7 +1566,7 @@ A redeem-returned code outside 6~11 is clamped to 9 (`IdentityRejected`) — a t
 
 **Propagation** — the authoritative `Account` / `DisplayName` ride the existing roster path as a unified `RosterEntry` (`PlayerId / ConnectionState / ReadyState / Account / DisplayName`), which **replaces** the former index-parallel lists on `SyncComplete` (52), `LateJoinAccept` (73), `ReconnectAccept` (71), `SpectatorAccept` (61) and the in-memory `ConnectionResult`. Per-join notifications `PlayerJoinNotification` / `LateJoinNotification` (75) carry scalar `Account` / `DisplayName`. The name fields are encoded as `FixedString64` (62 UTF-8 bytes); a longer value is truncated at a char boundary by `RosterEntry.ToFixedName` with a build warning + dev assert (not expected — the validators reject an empty or >62-byte account at the source).
 
-**Reconnect** — identity is **not** re-validated on reconnect (the nonce is one-time and the ticket may have expired). The authority caches `{account, displayName}` keyed by session slot at first validation and restores it after the reconnect auth gate (`SessionMagic`) passes; the cache is evicted at session end.
+**Reconnect** — identity is **not** re-validated on reconnect (the nonce is one-time and the ticket may have expired). The authority caches `{account, displayName}` keyed by session slot at first validation and restores it after the reconnect auth gate (`SessionMagic` and the player's reconnect token — see Reconnect Protocol) passes; the cache is evicted at session end.
 
 **Lobby protocol (Game Service Layer, recommended)** — the core does not implement this; the reference validators follow it:
 
@@ -1301,35 +1605,86 @@ Idle → Playing → Paused → Playing
 
 ### 10.2 ReplayData File Format
 
-The file is stored uncompressed, self-framed by the leading 4 bytes `RPLY` magic; the loader (`ReplaySystem`) requires it.
+The file is stored uncompressed, self-framed by the leading 4 bytes `RPLY` magic; the loader
+(`ReplaySystem`) requires it. `ReplayMetadata.CURRENT_VERSION` is **5**, and the loader demands equality —
+any other version is rejected rather than parsed with the current layout ([Replay.md §7](Replay.md) rule 5).
 
-- **Format**: leading 4 bytes `RPLY` (0x52504C59) followed by the payload below
-
-Payload:
+Commands are **not** interleaved with tick headers. They live in one contiguous stream, and a trailing
+offset table is the index into it — that is what makes seeking a lookup rather than a scan.
 
 ```
-┌──────────────────────────────────────┐
-│ uint   MagicNumber = 0x52504C59      │  "RPLY" (uncompressed path only)
-├──────────────────────────────────────┤
-│ Metadata:                            │
-│   int    Version (currently 1)       │
-│   string SessionId (GUID)            │
-│   long   RecordedAt (DateTime ticks) │
-│   long   DurationMs                  │
-│   int    TotalTicks                  │
-│   int    PlayerCount                 │
-│   int    TickIntervalMs              │
-│   int    RandomSeed                  │
-├──────────────────────────────────────┤
-│ int TickCount                        │
-│ for each tick:                       │
-│   int Tick                           │
-│   int CommandCount                   │
-│   for each command:                  │
-│     int    CommandDataLength         │
-│     byte[] CommandData               │
-└──────────────────────────────────────┘
+┌─ 4 ─────────────────────────────────────────────────────────────────────┐
+│ uint  MagicNumber = 0x52504C59                 "RPLY"                   │
+├─ variable ──────────────────────────────────────────────────────────────┤
+│ Metadata:                                                               │
+│   int    Version                               = CURRENT_VERSION (5)    │
+│   string SessionId                             local GUID, per peer     │
+│   long   RecordedAt (DateTime ticks) · long DurationMs                  │
+│   int    TotalTicks · int PlayerCount · int TickIntervalMs              │
+│   int    RandomSeed                                                     │
+│   ── SimulationConfig — restored by ToSimulationConfig() ──────────────  │
+│   int    InputDelayTicks · int MaxRollbackTicks · int SyncCheckInterval │
+│   bool   UsePrediction                         one byte                 │
+│   int    MaxEntities · int Mode (NetworkMode)                           │
+│   int    HardToleranceMs · int InputResendIntervalMs                    │
+│   int    MaxUnackedInputs · int ServerSnapshotRetentionTicks            │
+│   int    EventDispatchWarnMs · int TickDriftWarnMultiplier              │
+│   int    StageId · blob MatchConfigData        opaque, game-defined     │
+│   ── game slot ───────────────────────────────────────────────────────  │
+│   blob   GameCustomData                        e.g. the result claim    │
+│   ── the tick-0 world ────────────────────────────────────────────────  │
+│   blob   InitialStateSnapshot                  SerializeFullState(0)    │
+│   ── reproduction anchors + completion marker ────────────────────────  │
+│   long   LayoutFingerprint · long StaticColliderFingerprint             │
+│   long   NavFingerprint · long GameFingerprint                          │
+│   long   InitialStateHash · int InitialStateTick                        │
+│   int    EndReason (ReplayEndReason)                                    │
+│   ── tick-0 roster, and per-player verified data parallel to it ──────  │
+│   int    n · int InitialRoster[n]              empty ⇒ built elsewhere  │
+│   int    m · int InitialEntitlementLengths[m]                           │
+│   blob   InitialEntitlementData                concatenated, sliced by  │
+│                                                the lengths above       │
+│   ── layout inputs: restored on playback ────────────────────────────   │
+│   int    p · int PrunedComponentTypeIds[p]                              │
+│   int    q · int ComponentMaxCountTypeIds[q]                            │
+│           int ComponentMaxCountValues[q]                                │
+├─ 4 ─────────────────────────────────────────────────────────────────────┤
+│ int  TickCount            entries in the offset table                   │
+├─ 4 ─────────────────────────────────────────────────────────────────────┤
+│ int  StreamSize           bytes of command stream                       │
+├─ StreamSize ────────────────────────────────────────────────────────────┤
+│ command stream — one chunk per recorded tick:                           │
+│   int    CommandCount                                                   │
+│   for each command:                                                     │
+│     int    Size                 bytes in the record below               │
+│     int    CommandTypeId · int PlayerId · int Tick                      │
+│     byte[] Payload              Size − 12, per command type             │
+├─ TickCount × 12 ────────────────────────────────────────────────────────┤
+│ offset table:  int Tick · int Offset · int Length      × TickCount       │
+└─────────────────────────────────────────────────────────────────────────┘
+
+blob   = int length + that many bytes (length 0 ⇒ nothing follows)
+string = int UTF-8 byte count + those bytes
+all integers little-endian; no padding, no per-section checksum
 ```
+
+A tick's commands are `stream[Offset .. Offset + Length)`. The stream itself is not self-framed, which has
+three consequences for any reader:
+
+- **The table is the index; do not scan the stream.** Chunk order is *recording* order. It is ascending in
+  a match that never corrected, but a rollback re-records ticks and breaks that.
+- **The stream may hold dead bytes.** A re-record of the same serialized length overwrites in place (this
+  is what stops a rollback-heavy match from inflating the buffer); a different length is appended and the
+  superseded bytes stay. Only what the table points at is live, and `StreamSize` counts both.
+- **Trailing bytes are ignored, not rejected.** The loader reads exactly what the header describes, so
+  anything appended past the offset table is neither parsed nor refused; file length attests to nothing.
+
+Measured shape (Brawler, 4,982 ticks, two players at tick 0 plus one late joiner): 783,682 bytes total —
+~1.9 KB metadata of which 1,511 bytes is the tick-0 snapshot, a 721,962-byte stream at ~145 B/tick, and a
+59,784-byte offset table. Nothing is compressed on the way out (gzip: 12×).
+
+> See [Replay.md §3](Replay.md) for the same layout from a game developer's side, and §10 there for what a
+> server-side verifier can and cannot conclude from these fields.
 
 ### 10.3 Playback Features
 
@@ -1407,4 +1762,4 @@ Payload:
 
 ---
 
-*Last updated: 2026-06-18 — ReliableCommandSubmit=23, IReliableCommand authoritative placement*
+*Last updated: 2026-08-23 — setup fingerprints on the ready exchange (§9.4.4), `[KlothoCleanup]` tick-end passes (§2.6 / §7.6), component signals wired (§7.4), runtime NavMesh rebake + memory / perf diagnostics in the layout and config tables*

@@ -44,6 +44,7 @@ EntityRef e = reader.ReadEntityRef();
 
 - **All integers are little-endian** (`BinaryPrimitives`), so the wire format is identical across platforms and architectures.
 - **Bounds checking is `[Conditional("DEBUG")]`** — `SpanWriter` throws "buffer overflow" in debug builds if you under-size the buffer, but the check is compiled out of release. So `GetSerializedSize()` must be correct; the generator computes it for you.
+- **Reading is checked in every build.** Each `SpanReader` read is bounds-checked by the span, and `Skip` refuses to move past the end. A generated `Deserialize` also checks every collection count against the bytes left *before* it allocates — each element writes at least a known number of bytes (its size, or the 4-byte length prefix of a `string` / `byte[]`), so a count that cannot fit throws `InvalidDataException` instead of allocating for it. A count the writer produced always passes. For a network message the throw ends in `MessageSerializer.Deserialize` returning null, and the server or host disconnects the sender.
 - **`ISpanSerializable`** is the manual contract — `Serialize(ref SpanWriter)`, `Deserialize(ref SpanReader)`, `GetSerializedSize()`. The generator implements exactly this shape; `IComponent` ([ECS.md](ECS.md)) extends it with `GetHash`.
 - **`SerializationBuffer`** is a pooled, `IDisposable` managed `byte[]` for when you need a heap buffer instead of `stackalloc`.
 
@@ -174,6 +175,18 @@ The generator maps these directly (fixed size in bytes shown where applicable):
 
 **Reference categories only** (`[KlothoSerializable]` Entity/Command/Message/Event, *not* components) additionally support **collections** of supported element types: `T[]`, `List<T>`, and `Dictionary<TKey,TValue>`.
 
+**Null and empty.** The codec never carries a null collection: a null one is written as empty and reads back as an empty instance.
+
+| Field | A null value is written as | Reads back as |
+| ---- | ---- | ---- |
+| `string` | `""` | `""` |
+| `byte[]` | empty | `null` (an empty array also reads back as `null`) |
+| `T[]` / `List<T>` / `Dictionary<TKey,TValue>` | empty (count 0) | an empty instance — a zero-length array is `Array.Empty<T>()` |
+
+So null is not a value you can send. If a command needs "absent" as distinct from "empty", give it a `bool`. Initialize collection fields where you declare them (`= new List<int>()`, `= System.Array.Empty<int>()`); the generator warns (**KLSG008**) when one has no initializer. The warning matters most for commands in server-driven mode: the client predicts with the object it submitted, while the server — and the client's own resimulation once the tick is verified — runs the decoded copy, so a null is seen as null only during prediction.
+
+On read, a `List`/`Dictionary` field that is null is created at the read count; an existing one is cleared and refilled, so a pooled command allocates only on its first read. A `readonly` field or get-only property is always refilled in place.
+
 > **Components are different.** A `[KlothoComponent]` struct must be **`unmanaged`** — value types only, no `string`/array/`List`/`Dictionary`/managed references. For text in a component use `FixedString32`/`FixedString64` (the fixed-width string entry above — first-class mapped types that serialize as a constant 32/64 bytes); for inline arrays use a fixed-size value struct. This is why the component and `[KlothoSerializable]` planes have different type rules.
 
 Additionally, a **`[KlothoSerializableStruct]` value struct** ([§3.1](#31-klothoserializablestruct--reusable-inline-field-bundles)) is supported as a **direct field** in all three host categories — it serializes inline via its own generated codec. Because it must itself be `unmanaged`, it is also valid inside a `[KlothoComponent]`. In the reference categories it is **also** supported as a **`List<T>` / `T[]` element** (each element serialized inline via the struct's codec; serialized size is `count * <const>`). It is **not** supported as a `Dictionary` key/value, nor as a `struct`-typed property.
@@ -210,6 +223,7 @@ The generator reports compile-time errors/warnings so a malformed type fails the
 | `KLSG004` | Error | `[KlothoSerializable]` base is not `EntityBase`/`CommandBase`/`NetworkMessageBase` (or `SimulationEvent`). |
 | `KLSG005` / `KLSG006` | Error | Unsupported collection element / dictionary key-value type. |
 | `KLSG007` | Error | Duplicate wire `TYPE_ID` within a category. |
+| `KLSG008` | Warning | Collection field (`T[]`/`List<T>`/`Dictionary<K,V>`) has no initializer — a null is written as empty and reads back empty ([§6](#6-supported-field-types)). Not reported for a type with manual serialization ([§10](#10-manual-serialization-escape-hatch)). Also reported for data assets. |
 | `KLSG_ECS001` | Error | Duplicate `[KlothoComponent]` type id. |
 | `KLSG_ECS002` | Error | `[KlothoComponent]` struct doesn't implement `IComponent`. |
 | `KLSG_ECS003` | Error | `[KlothoComponent]` struct is not `unmanaged`. |
@@ -236,10 +250,34 @@ The `KLOTHO_DET*` codes come from a separate **`DeterminismAnalyzer`** (a Roslyn
 The generator ships **prebuilt** as `com.xpturn.klotho/Plugins/Analyzers/KlothoGenerator.dll` (so consumers don't compile it). When you change generator source under `Tools/KlothoGenerator/`, rebuild and redeploy the DLL:
 
 ```bash
-Tools/gen.sh        # dotnet build -c Release, then copies the DLL into Plugins/Analyzers/
+Tools/gen.sh                 # dotnet build -c Release, then copies the DLL into Plugins/Analyzers/
+Tools/pack-godot-addon.sh    # Godot consumers: copies that same DLL into addons/klotho/Analyzers/
 ```
 
-For debugging the **output**, the generator also writes each `.g.cs` to `Tools/Generated/<AssemblyName>/` (best-effort; skipped under PackageCache paths). Read those files to see exactly what was emitted for a given type — useful when a hash mismatch or a serialization size bug is suspected.
+Godot projects get the generator through the addon rather than the Unity package, and the addon's
+`Klotho.props` references it as `<Analyzer Include="…/Analyzers/KlothoGenerator.dll" />`. The two
+copies are one build — pack after `gen.sh`, or the addon keeps generating with the older DLL.
+
+For debugging the **output**, the generator can also write each `.g.cs` to `Tools/Generated/<AssemblyName>/` in your project root. This dump is **opt-in and off by default**: it is written only when `Tools/Generated/` already exists, and the generator never creates that directory. So:
+
+```bash
+mkdir -p Tools/Generated   # turn the dump on for this project
+rm -rf Tools/Generated     # turn it off again
+```
+
+**Turning it on under a running IDE gives a partial dump.** The generator rewrites a type only when
+that type's inputs changed, so types the IDE has already cached are not re-emitted and the folder
+fills in one edit at a time. That looks like the feature is broken. Restart the IDE, or run a clean
+`dotnet build`, for the complete dump. (Turning it *off* needs neither — removing the directory
+stops the writes immediately.)
+
+That caching is the same property that keeps an IDE responsive: per-type generation is keyed on the
+type's own inputs plus two strings (project root and assembly name), **not** on the `Compilation`
+object, which is a new instance after every keystroke. Editing one file therefore re-emits the types
+you touched rather than every tagged type in the assembly. Unity does not benefit — it recompiles a
+whole assembly at a time regardless — and the generated code is identical either way.
+
+When it is on, a file whose content has not changed is left alone (no rewritten timestamp), so the dump does not churn in version control. The dump is a debug aid, never a build input — nothing references those files, and deleting them changes no build. It is skipped entirely for sources under PackageCache, and for any project whose paths carry no `Assets/` or `Packages/` segment (a plain .NET or Godot project, for instance). Without it, `dotnet build -p:EmitCompilerGeneratedFiles=true` gives you the same generated sources under `obj/`.
 
 > The generator is a `netstandard2.0` Roslyn `IIncrementalGenerator`. Generator source uses `Microsoft.CodeAnalysis`; it is build-time only and never shipped to the runtime. The same DLL also hosts the `DeterminismAnalyzer` (`DiagnosticAnalyzer`) that emits the `KLOTHO_DET*` warnings ([§8](#8-diagnostics-reference)).
 
@@ -247,7 +285,9 @@ For debugging the **output**, the generator also writes each `.g.cs` to `Tools/G
 
 ## 10. Manual Serialization Escape Hatch
 
-If a type already declares its own `Serialize`/`Deserialize`/`GetSerializedSize` (the generator detects this as "manual serialization"), the generator won't overwrite them — you keep full control for an exotic encoding. Use this sparingly: hand-written codecs must keep `GetSerializedSize()` exact (release builds skip the bounds check) and must stay byte-identical across peers, which is exactly the discipline the generator exists to enforce for you.
+If a type already declares its own `Serialize`/`Deserialize`/`GetSerializedSize` (the generator detects this as "manual serialization"), the generator won't overwrite them — you keep full control for an exotic encoding. Use this sparingly: hand-written codecs must keep `GetSerializedSize()` exact (release builds skip the bounds check) and must stay byte-identical across peers, which is exactly the discipline the generator exists to enforce for you. The null rule of [§6](#6-supported-field-types) is yours too: a type with manual serialization gets no **KLSG008**, and what a null collection becomes on the wire is up to your codec.
+
+Two more rules come with a codec that reads bytes from another machine. **Check a length or count against `reader.Remaining` before you allocate for it** — the generated code does, and `DesyncProbePayload.TryUnpackL1` shows the hand-written form (a negative count, or one whose elements cannot fit, is refused first). **Assign every member in `DeserializeData`, unconditionally** — commands are pooled, and a command whose decode fails part-way is returned to the pool half-filled, so a member you write only on some paths keeps whatever the last payload left in it.
 
 ---
 

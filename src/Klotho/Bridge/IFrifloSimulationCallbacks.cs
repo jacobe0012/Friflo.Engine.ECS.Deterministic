@@ -64,5 +64,9 @@ public interface IFrifloCommandSink
     /// Submit a command for the local player. Its <c>PlayerId</c> and <c>Tick</c> are assigned by
     /// the framework, so any values already on the command are overwritten.
     /// </summary>
+    /// <remarks>
+    /// Rent the command with <c>CommandPool.Get&lt;T&gt;()</c> and set every payload field.
+    /// Sending transfers ownership to Klotho, which may immediately return it to the pool.
+    /// </remarks>
     void Send(ICommand command);
 }

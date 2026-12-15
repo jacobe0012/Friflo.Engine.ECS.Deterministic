@@ -1,6 +1,8 @@
 # Game Developer API Overview
 
-> Related: [Workflow](GameDevWorkflow.md)
+> Related: [Cookbook.md](Cookbook.md) ("I want to X" → where to look) · [Workflow](GameDevWorkflow.md) (step-by-step) · [ECS.md](ECS.md) (the ECS in depth — components, filters, systems, rollback) · [ECSMemoryOptimization.md](ECSMemoryOptimization.md) (`MaxCount` and pruning) · [DesyncDiagnostics.md](DesyncDiagnostics.md) (when the hashes disagree)
+>
+> This page is the **API surface**: what to call, what it is called, and what the compiler enforces. For the reasoning behind the ECS design — why one heap, why filters pick the smallest storage, what rollback actually restores — read [ECS.md](ECS.md).
 
 ---
 
@@ -8,7 +10,8 @@
 
 ```csharp
 // A component authored by the game developer
-[KlothoComponent(100)]  // Unique ID — 1–99 reserved for the framework, 100+ for game developers
+[KlothoComponent(100)]                          // Unique ID — 1–99 reserved for the framework, 100+ for games
+[StructLayout(LayoutKind.Sequential, Pack = 4)] // REQUIRED — omitting it is a compile error
 public partial struct HeroComponent : IComponent
 {
     public int Level;
@@ -18,19 +21,64 @@ public partial struct HeroComponent : IComponent
 
 The source generator emits `Serialize` / `Deserialize` / `GetSerializedSize` / `GetHash` automatically. Duplicate IDs are caught at compile time.
 
+Three things the compiler enforces, so you find out at build time rather than at the first desync:
+
+- **`[StructLayout(LayoutKind.Sequential, Pack = 4)]` is mandatory** on every `[KlothoComponent]` struct (`KLOTHO_STRUCT_LAYOUT_MISSING`, error). The heap lays components out by their declared field order, and two runtimes must agree on it byte for byte.
+- **`partial`** — required so the generator can complete the type.
+- **`unmanaged`, float-free fields** — `FP64` / integer / bool / fixed buffers. No `float`, `double`, `string`, array, or reference. For text use `FixedString32` / `FixedString64`.
+
+And one thing it cannot enforce: **never renumber a shipped component id.** The id is what the state hash walks in ascending order and what the layout fingerprint folds, so changing one is a hash-and-wire break for every peer. Append new ids; never reshuffle.
+
+**Slot cap (`MaxCount`)** — by default a component type reserves one heap slot per entity (`maxEntities`). A type only a handful of entities ever carry does not need that, and a *large* component left at full capacity is where frame memory usually goes:
+
+```csharp
+[KlothoComponent(104, MaxCount = 96)]           // 96 slots, not maxEntities slots
+[StructLayout(LayoutKind.Sequential, Pack = 4)]
+public partial struct SkillCooldownComponent : IComponent { public int RemainingTicks; }
+```
+
+The effective count is `min(MaxCount, maxEntities)`, and adding one carrier past the cap **throws** rather than growing — size it for the worst case. It is a determinism input (every peer must agree), so it belongs in source, or in `ISimulationConfig.ComponentMaxCountOverrides` when you cannot touch the source. It is ignored on a singleton (`KLSG_ECS006`, warning). Measure before capping: [ECSMemoryOptimization.md](ECSMemoryOptimization.md).
+
+**One-tick components** — add `[KlothoCleanup(CleanupMode.RemoveComponent)]` (or `DestroyEntity`) and the engine disposes of the component (or its entity) at the end of every tick, so no cleanup system is needed:
+
+```csharp
+[KlothoComponent(101)]
+[KlothoCleanup(CleanupMode.RemoveComponent)]    // gone by the next tick
+[StructLayout(LayoutKind.Sequential, Pack = 4)]
+public partial struct HitMarkComponent : IComponent { public int Damage; }
+```
+
+A component added in `Update` is visible to `PostUpdate`, `LateUpdate` and any `ISignalOnComponentAdded<T>` listener in the same tick, and gone on the next one. Like `MaxCount`, the mode is folded into the layout fingerprint, so two builds that disagree about it are refused before the first tick instead of desyncing from it. See [ECS.md §3](ECS.md#3-defining-a-component) for the full rules (a cleaned-up singleton must be read with `TryGetSingleton`; `DestroyEntity` on a singleton is a compile error).
+
+> You will also see **`[KlothoCoreComponent]`** on engine components. It marks a type as engine-essential so memory pruning can never drop it — you do not normally apply it to your own types, and it says nothing about lifetime (combining it with `[KlothoCleanup]` is a warning, `KLSG_ECS007`).
+
 ### Built-in Components
 
-| Component | Fields | Purpose |
+Two sets, and the difference matters: **engine components** are read or written by the engine itself, while
+**gameplay components** are optional reference implementations you can ignore entirely.
+
+**Engine components** (`Runtime/ECS/Components/`). All but `OwnerComponent` carry `[KlothoCoreComponent]`, so
+memory pruning can never drop them:
+
+| Component | Id | Fields | Purpose |
+|---|---|---|---|
+| `TransformComponent` | 1 | `Position`, `Rotation`, `Scale`, `PreviousPosition`, `PreviousRotation`, `PreviousInitialized`, `TeleportTick` | Position / rotation / scale + the view-interpolation prev-snapshot (see §4.1) |
+| `OwnerComponent` | 2 | `OwnerId` | Owning player. The usual key for "may this command touch this entity" |
+| `ErrorCorrectionTargetComponent` | 3 | *(marker)* | Marks an entity the engine may smooth toward a corrected state — your simulation adds it; `EnableErrorCorrection` alone produces no deltas ([SimulationConfigGuide §1.1](./SimulationConfigGuide.md#11-enabling-error-correction--three-touches)) |
+| `SessionParticipantComponent` | 4 | `PlayerId` | Engine writes one per active player at `Start()`, as an all-participants-spawned gate |
+| `RandomSeedComponent` | 5 | `Seed` (ulong) | **Singleton.** Engine-injected at session start and restored via FullState on LateJoin / Reconnect / Spectator / Replay. Read `frame.GetReadOnlySingleton<RandomSeedComponent>().Seed` and combine with `DeterministicRandom.FromSeed(seed, featureKey, frame.Tick)` for rollback-stable RNG streams |
+| `MatchEndStateComponent` | 26 | `Ended`, `WinnerPlayerId` (`-1` = draw) | **Singleton.** Match-end bookkeeping the engine reads for the end-of-match ladder |
+
+**Optional gameplay components** (`Runtime/Gameplay/Components/`) — plain components with no engine privileges:
+
+| Component | Id | Fields |
 |---|---|---|
-| `TransformComponent` | `Position`, `Rotation`, `Scale`, `PreviousPosition`, `PreviousRotation`, `PreviousInitialized`, `TeleportTick` | Position / rotation / scale + view-interpolation prev-snapshot (see §4.1) |
-| `VelocityComponent` | — | Velocity |
-| `MovementComponent` | `TargetPosition`, `IsMoving` | Movement control |
-| `HealthComponent` | `CurrentHealth`, `MaxHealth` | Health |
-| `CombatComponent` | `AttackDamage`, `AttackRange` | Combat |
-| `OwnerComponent` | `OwnerId` | Owner (player) |
-| `PhysicsBodyComponent` | — | Physics body |
-| `NavAgentComponent` | — | Navigation agent |
-| `RandomSeedComponent` | `Seed` (ulong) | **Singleton** (`[KlothoSingletonComponent]`). Engine-injected at session start (and restored via FullState on LateJoin / Reconnect / Spectator / Replay). Read via `frame.GetReadOnlySingleton<RandomSeedComponent>().Seed`; combine with `DeterministicRandom.FromSeed(seed, featureKey, frame.Tick)` to derive rollback-stable RNG streams |
+| `HealthComponent` | 21 | `MaxHealth`, `CurrentHealth` |
+| `VelocityComponent` | 22 | `Velocity` (`FPVector3`) |
+| `MovementComponent` | 23 | `MoveSpeed`, `TargetPosition`, `IsMoving` |
+| `CombatComponent` | 24 | `AttackDamage`, `AttackRange` |
+| `PhysicsBodyComponent` | 25 | `RigidBody`, `Collider`, `ColliderOffset` |
+| `NavAgentComponent` | 11 | Navigation agent — tuning (`Speed`, `Radius`, `StoppingDistance`, …), live state (`Position`, `Velocity`, `DesiredVelocity`), and a fixed `Corridor[128]`. Owned by the navigation module; see [Navigation.Rebake.md](Navigation.Rebake.md) |
 
 ### Singleton Components
 
@@ -38,7 +86,8 @@ Mark a component type with `[KlothoSingletonComponent]` to enforce one-carrier-p
 
 ```csharp
 [KlothoComponent(106)]
-[KlothoSingletonComponent]   // exactly one entity may carry this component
+[KlothoSingletonComponent]                      // exactly one entity may carry this component
+[StructLayout(LayoutKind.Sequential, Pack = 4)]
 public partial struct GameTimerStateComponent : IComponent
 {
     public int  StartTick;
@@ -60,16 +109,26 @@ public partial struct GameTimerStateComponent : IComponent
 
 | Interface | Invocation | Purpose |
 |---|---|---|
-| `ISystem` | Phase.Update / PostUpdate / LateUpdate | General per-tick logic |
-| `ICommandSystem` | Phase.PreUpdate (on command receipt) | Command handling |
+| `ISystem` | Any phase — PreUpdate / Update / PostUpdate / LateUpdate | General per-tick logic. Phases run in enum order; within one phase, registration order |
+| `ICommandSystem` | Per received command, ahead of every `Update` | Command handling |
 | `IInitSystem` | Once at simulation init | Initialization |
 | `IDestroySystem` | Once at simulation shutdown | Cleanup |
 | `ISyncEventSystem` | When a Verified tick is finalized | Sync-event emission |
 | `IEntityCreatedSystem` | Right after entity creation | React to creation |
-| `IEntityDestroyedSystem` | Right before entity destruction | React to destruction |
-| `ISignalOnComponentAdded<T>` | On component add | Component reactions |
-| `ISignalOnComponentRemoved<T>` | On component remove | Component reactions |
-| `ISignal` (custom) | When `SystemRunner.Signal<T>()` is called | System-to-system signaling |
+| `IEntityDestroyedSystem` | Right before entity destruction, **after every component has been removed** | React to destruction. `IsAlive` is still true, but `Has<T>`/`Get<T>` no longer work — use `ISignalOnComponentRemoved<T>` if you need the component values — [ECS.md](ECS.md) §6 |
+| `ISignalOnComponentAdded<T>` | On `Frame.Add<T>` — the only path that adds | Component reactions. Fires **after** the insert with a `ref` into the slot (you may adjust what was just added). Fires again on every resim, and must not add/remove components — [ECS.md](ECS.md#6-writing-systems) §6 |
+| `ISignalOnComponentRemoved<T>` | On `Frame.Remove<T>`, per component on `DestroyEntity`, and per carrying entity on a `[KlothoCleanup]` clear | Same rules. Fires **before** the removal and receives the value **by value** — read what you need from that value, not back out of the frame — [ECS.md](ECS.md#6-writing-systems) §6 |
+| `ISignal` (custom) | When `SystemRunner.Signal<T>()` is called | System-to-system broadcast. Unrelated to the two component signals above (they deliberately do not derive from `ISignal`), and its invoker allocates per call — see §8 |
+
+**Tick order.** Knowing this answers most "will my system see that component this tick or next" questions:
+
+1. `ICommandSystem.OnCommand` — once per received command.
+2. The built-in previous-transform pass (feeds view interpolation, §4.1).
+3. `ISystem.Update` for every system, in phase then registration order.
+4. The built-in `[KlothoCleanup]` passes — `RemoveComponent` storages emptied, then `DestroyEntity` carriers destroyed (§1). Skipped entirely when nothing declares the attribute.
+5. `Tick++`.
+
+The snapshot and the state hash are taken **after** all of that, so what rolls back and what peers compare is the post-cleanup state.
 
 ### Implementation Examples
 
@@ -109,6 +168,32 @@ public class SpawnCommandSystem : ICommandSystem
 ## 3. System Registration & Engine Integration API
 
 Callbacks are split into the **deterministic side (`ISimulationCallbacks`)** and the **client-view side (`IViewCallbacks`)**. Place deterministic code that must run identically on every peer (server, client, replay) in `ISimulationCallbacks`; place non-deterministic client logic such as UI, animation, and spawn commands in `IViewCallbacks`.
+
+**System registration** — `AddSystem(system, phase)` runs systems in phase order, and within a phase in
+registration order. The optional third argument is a **perf-report label only**:
+
+```csharp
+simulation.AddSystem(new KnockbackSystem(events), SystemPhase.Update, group: "combat");
+```
+
+It groups the system in the per-system perf report and does nothing else — no effect on execution order,
+state, hashing, or the layout fingerprint, so peers that label their systems differently still play together.
+It is ignored on registrations that do not implement `ISystem` (only those are measured), `"combat"` and
+`"Combat"` are two different groups since nothing beyond trimming is validated — keep labels in a `const` —
+and short labels read better because the longest name widens the report's whole first column.
+
+The report itself is opt-in and hard-gated: with it off, no `Stopwatch` or GC call happens at all.
+
+```csharp
+sim.EnableSystemPerfMonitor(warmupExecutions: 4);   // exclude first-call JIT from steady-state figures
+// ... run the match ...
+logger.KInformation(sim.AppendSystemPerfLog());     // per-system time + per-tick allocation, plus group totals
+```
+
+Rows print as `combat/KnockbackSystem`, group totals as a trailing `= combat` row, and only additive columns
+are filled in the totals (per-system peaks happened on different ticks, so neither their max nor their sum is
+"what this group cost in one tick"). Two caveats the report states itself: rows that never executed are
+omitted, and `ICommandSystem` work is not measured at all — so the totals are not the whole tick.
 
 ### ISimulationCallbacks — Deterministic Common
 
@@ -204,11 +289,49 @@ var setup = new KlothoSessionSetup
     AppVersion          = Application.version,        // Godot: ProjectSettings.GetSetting("application/config/version") or a literal
     DeviceIdProvider    = new UnityDeviceIdProvider(), // Godot: new GodotDeviceIdProvider()  (OS.GetUniqueId())
     LifecycleObserver   = this,              // implements IKlothoSessionObserver (see §3.1)
+    AllowLayoutMismatch = false,             // dev escape hatch — see "Build-mismatch check" below
 };
 var session = KlothoSession.Create(setup);
 ```
 
-`SessionConfig` carries the 16 host-decided session fields (`RandomSeed`, `MaxPlayers` / `MinPlayers` / `MaxSpectators`, late-join/reconnect policy & tuning, chain-stall watchdog, countdown, match-end grace). Author it once as a `USessionConfig` ScriptableObject and reuse across scenes — `KlothoSession.Create()` copies the values into an internal `SessionConfig` (so editor assets are never mutated, and `RandomSeed = 0` is auto-replaced by `Environment.TickCount` on host). Passing `null` falls back to the runtime default `new SessionConfig()` — convenient for tests and replay paths.
+> **Build-mismatch check before the first tick.** Peers exchange two setup fingerprints on the ready message.
+> A **layout** difference means the registered component-type set (or a `MaxCount` / `[KlothoCleanup]` mode)
+> differs — that is state-hash input, so those peers would diverge from tick 0: the side with transport control
+> (dedicated server, P2P host) refuses the peer with `JoinFailReason.LayoutMismatch`, and a peer without it
+> leaves via `AbortReason.LayoutMismatch`. An **environment** difference (static colliders, navmesh, your own
+> fingerprint slot) is outside the state hash, so it is only a warning, and only compared before the match runs.
+>
+> The error message names the two sanctioned fixes: load the same assembly set on both sides — the usual cause
+> is a Unity Editor session registering Editor-only test assembly components against a player or dedicated-server
+> build — or prune the difference via `ISimulationConfig.SetRuntimePrunedComponentTypeIds`, which is an
+> **authority-side** action because the prune set is host/server authoritative.
+> `KlothoSessionSetup.AllowLayoutMismatch = true` (also on `SpectatorSessionSetup`) downgrades the refusal to a
+> log for development. It lives on the setup rather than in `ISimulationConfig` on purpose: a guest runs the
+> config it received over the wire, so a config-borne flag would read its default on exactly the peer that needs
+> it off. Set it per peer, and never in a shipping build.
+
+**On the join path, only your `SimulationConfig.Mode` is yours.** The config that governs a session is the one
+the authority authored: `KlothoSession.Create` takes `Connection.SimulationConfig` whenever there is a
+connection, so a joining peer's own authored `SimulationConfig` contributes nothing to the simulation — its
+`Mode` selected the role and that is all. Tuning `TickIntervalMs` or `InterpolationDelayTicks` in a local asset
+and then joining has no effect. The join APIs reflect this: `JoinP2PAsync` / `JoinServerDrivenAsync` take an
+`ISessionConfig` seed and no `ISimulationConfig` at all. `KlothoConnection` says so on every join, at
+Information level, immediately above the full list of received values.
+
+If you want to see *which* of your authored values the authority overrode, compare them yourself once the
+session exists — `session.Engine.SimulationConfig` is the resolved one:
+
+```csharp
+var resolved = session.Engine.SimulationConfig;
+if (resolved.TickIntervalMs != myAuthored.TickIntervalMs)
+    logger.KWarning($"tick {myAuthored.TickIntervalMs} -> {resolved.TickIntervalMs} (authority's)");
+```
+
+Klotho deliberately does not carry your authored config for this purpose. A diagnostic-only
+`ISimulationConfig` on the flow setup would read as an input — which is the same misreading the notice above
+exists to prevent — and the remedy never depends on which field differed: author it on the host or server.
+
+`SessionConfig` carries the 16 host-decided session fields (`RandomSeed`, `MaxPlayers` / `MinPlayers` / `MaxSpectators`, late-join/reconnect policy & tuning, chain-stall watchdog, countdown, match-end grace). Author it once as a `USessionConfig` ScriptableObject and reuse across scenes — `KlothoSession.Create()` copies the values into an internal `SessionConfig` (so editor assets are never mutated). `RandomSeed` is an **authored request**: it is copied verbatim, and `0` is resolved to a generated seed at match start by the authority — a non-zero value is used as-is. The config field is never overwritten with the effective seed, so read `IKlothoEngine.RandomSeed` (or the network service's `RandomSeed`) for the seed actually in play. Passing `null` falls back to the runtime default `new SessionConfig()` — convenient for tests and replay paths.
 
 ### 3.1 IKlothoSessionObserver — bulk-subscribed lifecycle
 
@@ -260,7 +383,7 @@ public class MyGameController : MonoBehaviour, IKlothoSessionObserver
 
 Default no-op implementations are provided on the interface, so the game only overrides the callbacks it needs. `OnReconnectFailed(ReconnectRejectReason reason)` mirrors `KlothoNetworkService.OnReconnectFailed` (see Specification §9.5) — symbolic names via `reason.ToName()`; `reason.RequiresUserChoice()` returns true for `AlreadyConnected`. `ReconnectRejectReason` / `JoinFailReason` are `enum : byte`, so a `switch` over them is exhaustive and IntelliSense lists the cases.
 
-Cold-start reconnect (via `KlothoConnectionAsync.ReconnectAsync` / `KlothoConnection.Reconnect`) surfaces server reject through `ReconnectFailedException` — catch it and branch on `e.Reason` (`ReconnectRejectReason`, same values as `OnReconnectFailed`).
+Cold-start reconnect (via `KlothoConnectionAsync.ReconnectAsync` / `KlothoConnection.Reconnect`) surfaces server reject through `ReconnectFailedException` — catch it and branch on `e.Reason` (`ReconnectRejectReason`, same values as `OnReconnectFailed`). The request presents the player's reconnect token from `PersistedReconnectCredentials.ReconnectToken`; credentials without it (token 0, such as those saved by an earlier version) are refused as `InvalidPlayer`. The built-in stores (`PlayerPrefsReconnectCredentialsStore`, `GodotReconnectCredentialsStore`) save the whole object; a store of your own that copies the fields one by one must copy `ReconnectToken` too.
 
 Normal join (`JoinP2PAsync` / `JoinServerDrivenAsync`) surfaces failure through `JoinFailedException` — catch it and branch on `e.Reason` (`JoinFailReason`). Transport/handshake reasons: `TransportStartFailed` / `TimedOut` / `ConnectionLost` / `Rejected` / `HostClosed` / `Unknown`. Server application-level rejections: `RoomFull` / `RoomNotFound` / `RoomClosing` / `LateJoinDisabled` / `ServerFull`. Cancellation surfaces as `OperationCanceledException`, not `JoinFailedException`. Notes: `ConnectionLost` (transport `NetworkFailure`) is the dominant "can't reach host" case; `Rejected` is transport-level only (wrong connection key / protocol mismatch), distinct from the server's app-level `RoomFull` / `RoomClosing` / etc.
 
@@ -342,17 +465,18 @@ var flow = new KlothoSessionFlow(setup);
 | Mode | Entry | Notes |
 |---|---|---|
 | P2P host | `flow.StartHostAndListen(simCfg, sessionCfg, roomName, address, port)` | synchronous — folds StartHost + HostGame + Transport.Listen with auto-teardown on failure. Returns the running session, or `null` on listen-bind failure (session already torn down); rethrows on other failures after teardown |
+| Local (single player) | `flow.StartLocal(simCfg, sessionCfg, roomName?)` | synchronous, one call — creates the session, takes the host role, auto-sends PlayerConfig, and declares ready. No socket: pair it with `NullTransport` to avoid binding a port (and the firewall prompt). `sessionCfg` is **copied**, and `MinPlayers` is forced to 1 on the copy — a solo match cannot start otherwise, and the caller's config (a `ScriptableObject` in Unity) is never written to. Everything else stays as authored: `CountdownDurationMs` defaults to 3000, so the session does nothing for 3s unless you author 0. Observers receive `SessionEntryKind.Local` |
 | P2P host (low-level) | `flow.StartHost(simCfg, sessionCfg)` | synchronous — escape hatch for custom ordering / multi-transport / tests. Caller drives `HostGame` + `Transport.Listen` and rollback manually |
 | Guest (any mode) | `flow.JoinAsync(strategy, transport, host, port, roomId, sessionCfg, ct, connectTimeoutMs?)` | unified entry — the `strategy` (from `KlothoModeStrategy.Resolve(simCfg)`) supplies the pre-join handshake and roomId normalization, so multi-mode games join without branching on the mode. P2P ignores `roomId`. Recommended for games that support more than one mode |
 | P2P guest (convenience) | `flow.JoinP2PAsync(transport, host, port, sessionCfg, ct, connectTimeoutMs?)` | fixed-mode overload of `JoinAsync` — no `roomId`. guest receives `sessionCfg` from `GameStartMessage` (the passed value is a seed). `connectTimeoutMs` optional (default 15s, positive only); failure throws `JoinFailedException` (branch on `e.Reason`) |
 | ServerDriven client (convenience) | `flow.JoinServerDrivenAsync(transport, host, port, roomId, sessionCfg, ct, connectTimeoutMs?)` | fixed-mode overload of `JoinAsync` — extra `roomId` parameter (P2P does not use it) |
-| Reconnect | `flow.ReconnectAsync(transport, creds, sessionConfigSeed, ct)` | `creds` is `PersistedReconnectCredentials` — carries `RoomId`, host address, magic. Mode is recovered from the credentials |
+| Reconnect | `flow.ReconnectAsync(transport, creds, sessionConfigSeed, ct)` | `creds` is `PersistedReconnectCredentials` — carries `RoomId`, host address, magic and the player's reconnect token. Mode is recovered from the credentials |
 | Spectator | `flow.SpectateAsync(host, port, roomId, ct)` | no-transport overload — library calls `KlothoFlowSetup.SpectatorTransportFactory` |
 | Replay | `flow.StartReplayFromFile(path)` | throws `xpTURN.Klotho.Replay.ReplayLoadException` on load failure |
 
 Branch by mode using `KlothoModeStrategy.Resolve(simCfg)` rather than reading `simCfg.Mode` directly. For the effective local role, call `strategy.ResolveRole(isHostPreference)` once and branch on the returned `KlothoRole` (`P2PHost` / `P2PGuest` / `SdClient`) — it folds the mode-vs-host-preference combination into a single value (ServerDriven ignores the preference), with `role.IsLocalHost()` / `role.IsReconnectEligible()` helpers.
 
-For session-created handling, implement the single role-bearing observer callback `IKlothoSessionObserver.OnSessionCreated(session, SessionEntryKind kind)` (§3.1) and branch on `kind` — one method covers all modes (Host / Guest / Replay / Spectator). (The former per-mode `KlothoSessionFlow.On*SessionCreated` events have been removed.)
+For session-created handling, implement the single role-bearing observer callback `IKlothoSessionObserver.OnSessionCreated(session, SessionEntryKind kind)` (§3.1) and branch on `kind` — one method covers all modes (Host / Guest / Replay / Spectator / Local). (The former per-mode `KlothoSessionFlow.On*SessionCreated` events have been removed.)
 
 `KlothoFlowSetup` also carries two optional factories that absorb common boilerplate (set them via the builder's `WithAutoPlayerConfig` / `WithSpectator`):
 
@@ -395,7 +519,7 @@ if (_spawnHandle != null && _spawnHandle.WouldCollideAt(tick)) return;
 if (HasCharacterFor(playerId)) _spawnHandle?.Confirm();
 ```
 
-`IReliableCommandHandle` surface: `WouldCollideAt(tick)` (caller-side empty-move skip), `Confirm()` (state-driven ack — caller decides), `Cancel()` (caller-side abort), `OutstandingTargetTick`, `OnRejected` / `OnResolved` events. `ReliabilityPolicy.Default` (RetryIntervalTicks=20 / ExtraDelayStep=4 / ExtraDelayMax=40 / TreatDuplicateAsAck=true / TreatPastTickAsEscalation=true) matches the prior Brawler spawn invariant. Construct a custom policy for other reliable-input scenarios (e.g. `TreatDuplicateAsAck=false` when the same logical command can legitimately fire multiple times).
+`IReliableCommandHandle` surface: `WouldCollideAt(tick)` (caller-side empty-move skip), `Confirm()` (state-driven ack — caller decides), `Cancel()` (caller-side abort), `OutstandingTargetTick`, `OnRejected` / `OnResolved` events. `ReliabilityPolicy.Default` (RetryIntervalTicks=20 / ExtraDelayStep=4 / ExtraDelayMax=40 / TreatDuplicateAsAck=true / TreatPastTickAsEscalation=true) matches the prior Brawler spawn invariant. Construct a custom policy for other reliable-input scenarios (e.g. `TreatDuplicateAsAck=false` when the same logical command can legitimately fire multiple times). A ServerDriven server drops an input that is further ahead than an honest client can be plus `ServerNetworkService.FutureInputSlackTicks` (256 by default), so an `ExtraDelayMax` — or an `extraDelay` passed to `InputCommand(command, extraDelay)` — above that slack needs the slack raised on the server — on a `RoomManager` server, per room from `RoomManagerConfig.OnRoomCreated`, which runs before the room takes peers: `config.OnRoomCreated += room => room.NetworkService.FutureInputSlackTicks = 512;` on the config `Build()` returns. A peer-to-peer host drops a guest's command past the same window with its own slack, `KlothoNetworkService.FutureInputSlackTicks` (256 by default), so an `extraDelay` above it needs it raised on the host.
 
 ### 3.5 EcsSimulation.GetSystem<T> — registered-system lookup
 
@@ -652,7 +776,9 @@ public partial class SpawnCharacterCommand : CommandBase, IReliableCommand
 }
 ```
 
-In ServerDriven the server assigns the execution tick (confirmed-only, no client predict); in P2P it falls back to the legacy `IssueOnce` path. Reliable commands share the non-slot system channel (not counted by `HasAllCommands`) and are **not predicted** — use only for latency-insensitive actions. See §3.4.
+In ServerDriven the server assigns the execution tick (confirmed-only, no client predict); in P2P it falls back to the legacy `IssueOnce` path. Reliable commands share the non-slot system channel (not counted by `HasAllCommands`) and are **not predicted** — use only for latency-insensitive actions. See §3.4. A ServerDriven server holds at most `ServerNetworkService.MaxPendingReliableCommands` (64 by default) of a player's reliable commands — those received but not yet placed on a tick, which before the match runs is all of them — and disconnects a peer that sends past it. Raise it if a game issues more between two server ticks: on a `RoomManager` server, per room from `RoomManagerConfig.OnRoomCreated`. A peer-to-peer host keeps at most `KlothoNetworkService.MaxReliableCommandsPerTick` (64 by default) of a guest's reliable commands for one tick, and disconnects a guest that sends past it. Commands from several frames can share a tick — while the recommended extra delay comes down, after a command issued with an extra delay, or before a late joiner's join tick — so a peer moves a reliable command that finds its tick holding that many of its own to the next tick, by its own value: set the same value on every peer. The host drops, without relaying, a reliable command whose sequence number it has already seen, and a retry carries the sequence number of the first send. It also drops a guest's reliable command for a tick below one that guest already sent a command for; a peer's own commands never go back a tick, so an honest one is not dropped. A peer-to-peer host does not send its own retry, which every other peer already holds, and a peer that applies a full state keeps each player's highest sequence number from before the full-state tick, so a retry of an earlier command is dropped there too.
+
+On a ServerDriven server a player's reliable commands run in the order the player issued them. Commands that share a tick run in ordering-key order — `OrderKey`, then `CommandTypeId`, then player, then `SequenceNumber` — and that is how several players' commands interleave. So the server places a command that would sort before the player's command already placed on a tick, and the player's commands after it, on the next tick: commands issued in one frame can run over more than one tick. Peer-to-peer gives no such guarantee: a player's reliable commands that share a tick run in ordering-key order. In ServerDriven, `IssueOnce` submits a reliable command through `IServerDrivenNetworkService.SendReliableCommand` (`ReliableCommandSubmit`), which carries `IReliableCommand`s only: the server disconnects a client that submits any other kind of command there.
 
 ---
 
@@ -677,6 +803,20 @@ IKlothoEngine event callbacks (view layer)
     ├── OnEventCanceled(tick, event)     — event invalidated by rollback
     └── OnSyncedEvent(tick, event)       — fired only on Verified ticks (EventMode.Synced)
 ```
+
+> **Which mechanism for "react when X happens"?** Three options, and picking wrong is the most common
+> determinism mistake:
+>
+> | You want | Use | Why |
+> |---|---|---|
+> | To change frame state in reaction to a component appearing / disappearing | `ISignalOnComponentAdded/Removed<T>` (§2) | Re-runs with the tick, so it is reproduced exactly. |
+> | Something to happen in the **real world** exactly once — a sound, a hit spark, an analytics counter | An event (this section), or `ISyncEventSystem` for the confirmed-only channel | A client re-executes a tick many times; only the verified channel fires once. |
+> | To read game state each frame for rendering | `engine.PredictedFrame.Frame` (§7) | No callback needed at all. |
+>
+> The trap is the middle row implemented with the top row. A component signal that increments a counter
+> *outside* the frame does not over-count by 2× — in a measured live server-driven match the dedicated server
+> executed each tick once while the client executed it **~10 times** on average, as inputs were confirmed. No
+> rollback, no hash mismatch, just normal operation.
 
 ### Game Event Definition Pattern
 
@@ -763,6 +903,12 @@ private void OnTickExecuted(int tick)
 | `frame.FilterWithout<T1, T2, T3, T4, TExclude>()` | ✅ |
 | `frame.FilterWithout<T1, T2, T3, T4, T5, TExclude>()` | ✅ |
 
+Every one of them carries a **development-build check** on the storage it walks: removing a component (or
+destroying an entity) mid-iteration throws `InvalidOperationException` on the next `Next()` unless the
+target was the entity that `Next()` had just handed out. Release players are unaffected — the check
+compiles away and the guard occupies no fields. `Docs/ECS.md` §5 has the mechanism, the four limits, and
+the per-configuration table.
+
 ### View transform pipeline
 
 The view base class (`EntityView` on Unity, `EntityViewNode` on Godot) handles lerp + `_errorVisual` composition + `VerifiedFrameInterpolator` branching as the
@@ -770,12 +916,62 @@ standard path. Every view receives one `ApplyTransform` call per frame — drive
 override `ApplyTransform` when special split is required (e.g. root vs interpolation target); regular views just
 inherit the base path.
 
+**Per-tick and per-frame are different hooks.** `OnUpdateView` runs from `Engine.OnTickExecuted` — once per simulation
+tick, right after the EVU reconciles spawns and despawns. `OnLateUpdateView` / `ApplyTransform` run per rendered frame.
+A view therefore sees far more frame callbacks than tick callbacks at any tick rate below the display rate.
+
+**A snapshot-interpolated view outlives its entity.** Its render position is `LastVerifiedTick -
+InterpolationDelayTicks`, so when the Verified frame stops carrying the entity the render is still `delay` ticks short
+of it — the view is kept until the render clock arrives, or the tail of the motion is never drawn. During that window
+the view keeps receiving `OnLateUpdateView` / `ApplyTransform` but **not** `OnUpdateView`: the entity is gone from the
+frame the game would query, so per-tick logic hung off that hook stops `delay` ticks before the view disappears. CSP
+views are destroyed immediately, because they render the Predicted frame and have no such gap.
+
+**`PlayerViewRegistry` keeps such a view registered for the whole grace**, because the map answers *"which view is on
+screen for this player"* rather than *"is this player's entity alive"* — a view still interpolating is still the thing
+a camera should follow. So `PlayerViews.Get(playerId)` can hand back a view whose entity has already left the Verified
+frame, and `OnLocalViewUnregistered` fires when the view is **destroyed**, `delay` ticks after the entity died. Read
+liveness from the frame, not from this map.
+
+**The grace covers views that already exist — not spawns still in flight.** View creation goes through
+`EntityViewFactory.CreateAsync`, and the shipped implementations complete synchronously on every path
+(`DefaultEntityViewPool.Rent` returns an already-completed task whether it hits the pool or instantiates, and the
+pool-less path is a plain `Object.Instantiate`), so for a default project there is nothing in flight to reason about.
+A game that overrides `CreateAsync` with a real asynchronous load (Addressables, for instance) introduces the case:
+if the load is still running when the entity leaves both the Verified and the Predicted frame, the in-flight result
+is discarded and no view appears. This is the same answer the synchronous path gives — reconciling for the first time
+at a tick the entity is already gone from creates nothing either — and it is deliberate. Inserting the view at that
+point would draw an entity for the remainder of its grace window, up to `InterpolationDelayTicks` of render time,
+and the entities this can happen to are by definition the ones whose load outlives their lifetime: projectiles and
+hit effects, which would flash in after the impact they belong to. Keep such views' loads warm (prewarm the pool)
+rather than relying on the grace to cover a slow one.
+
 Per-tick game-data updates (animator parameters / Renderer toggle / VFX SetActive) belong in `OnUpdateView` — it
 fires once per tick, before the per-frame transform application.
 
 When `ViewFlags.EnableSnapshotInterpolation` is set (typically SD-Client / Spectator remote views), the base path
 skips `_errorVisual` composition — the verified-frame interpolation already renders the authoritative state, so
 applying rollback-delta-based offset would double-correct and jitter.
+
+**The two paths read different frames, and that includes existence.** The CSP path's whole render basis is the live
+Predicted frame, so a view whose entity is not alive there writes nothing. The snapshot path renders the Verified
+timeline instead: an entity can be alive there while prediction has already destroyed it, and such a view keeps
+interpolating. The live frame is only its fallback for the ring-warmup window where no Verified frame covers the
+render time yet.
+
+When no Verified frame covers the render window — a freshly spawned remote entity, whose view exists as
+soon as the newest Verified frame has it while the render clock is still `InterpolationDelayTicks` behind —
+the snapshot path renders the **newest Verified pose**, not the live Predicted one. Rendering the prediction
+there put the view `lead + delay` ticks ahead of its own timeline and snapped it backward once the window
+arrived. The live frame is used only when there is no Verified frame at all (session start, late join,
+FullState restore).
+
+`UpdatePositionParameter.UninterpolatedPosition` / `UninterpolatedRotation` follow the same split. They are the
+tick-quantized value — the root transform under `_interpolationTarget`, and the snap target of the CSP teleport
+branch — sourced from the live Predicted frame on the CSP path and from the render window's `alpha = 0` endpoint (a
+Verified snapshot, at most one tick behind the interpolated child) on the snapshot path. A game that overrides
+`ApplyTransform` or sets an interpolation target should expect the root of a verified-rendered entity to hold an
+authoritative pose rather than a prediction.
 
 ### Engine event subscription
 
@@ -830,7 +1026,14 @@ frame.DestroyEntity(entity);  // all components removed automatically
 bool alive = frame.Entities.IsAlive(entity);
 ```
 
+A component declared `[KlothoCleanup(CleanupMode.DestroyEntity)]` (§1) destroys its carrier for you at the end of the tick — adding the marker is the whole "destroy this entity later" idiom, and two markers on one entity destroy it once.
+
 ### System-to-System Signal Pattern
+
+A general broadcast to every registered system implementing your own `ISignal`-derived interface. This is a
+**different mechanism** from the component signals in §2: `ISignalOnComponentAdded/Removed` deliberately do
+not derive from `ISignal`, so `Signal<TSignal>` cannot dispatch them — the engine calls those directly from
+`Frame.Add` / `Frame.Remove`.
 
 ```csharp
 // Define a Signal
@@ -850,6 +1053,11 @@ public class EffectSystem : ISystem, ISignalOnDamage
     public void Update(ref Frame frame) { }
 }
 ```
+
+> **Not for per-tick paths.** The invoker lambda above captures `target` and `damage`, so each broadcast
+> allocates, and the dispatch walks the whole registered-system list. Fine for occasional, event-shaped calls;
+> for something that fires every tick, write a flag on a component and let a system read it. And as with any
+> in-simulation callback, it re-runs on every re-execution of the tick — keep it writing to the frame only.
 
 ---
 

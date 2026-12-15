@@ -80,8 +80,8 @@ namespace xpTURN.Klotho.Core
         public event Action<AbortReason> OnMatchAborted;
         public event Action<ResetReason> OnMatchReset;
         public event Action OnResyncFailed;
-        // Invoked only under DEVELOPMENT_BUILD || UNITY_EDITOR (cleanup diagnostics).
-        // Suppress CS0067 in release/server builds where neither symbol is defined.
+        // Invoked only under DEBUG || UNITY_EDITOR (cleanup diagnostics).
+        // Suppress CS0067 in builds where neither symbol is defined.
 #pragma warning disable CS0067
         public event Action<int, int, WipeKind> OnPendingWipe;
 #pragma warning restore CS0067
@@ -108,14 +108,26 @@ namespace xpTURN.Klotho.Core
         // Sentinel int.MinValue: no prev cmd. First cmd trivially passes (targetTick > int.MinValue + 1).
         private int _lastSentCmdTick = int.MinValue;
 
+        // _lastSentCmdTick as it was when this peer last applied a corrective reset, or the newest tick at which the
+        // host held this peer's command when this peer last applied a full state that cleared its inputs, or -1. While
+        // the two are equal nothing has been sent since the reset.
+        private int _sentTickAtCorrectiveReset = -1;
+
         // Late-join spawn floor. A late-joining guest's own cmd.Tick must not precede its joinTick —
         // the PlayerJoinCommand at joinTick creates the participant slot and fires OnPlayerJoinedWorld,
         // which seeds join-time deterministic state (e.g. loadout seeds). A command landing earlier
         // consumes pre-seed state identically on every peer: no desync, but join-time guarantees
         // (entitlement enforcement) are silently bypassed. 0 = no floor (host / normal join / SD).
         // Set once via SetLateJoinCommandFloor before catchup completes; inert once
-        // CurrentTick + delays naturally passes it.
+        // CurrentTick + delays naturally passes it. Peer-to-peer, it is also this peer's own join tick until the
+        // input buffer holds the join (IsBeforeJoinTick).
         private int _lateJoinCommandFloorTick;
+
+        // Last tick of the empty commands the network service sends for a late joiner when its catchup ends, or
+        // int.MinValue. They do not pass through InputCommand, so _lastSentCmdTick stays below them and keeps
+        // marking a peer that has sent no command of its own; the monotonic clamp and the forward gap fill go on
+        // from the larger of the two. A full state that clears the buffer clears it.
+        private int _lateJoinPrefillEndTick = int.MinValue;
 
         // [Metrics][LagReductionLatency] tracker — measures actual clamp resolution time after
         // an ApplyExtraDelay decrease. Cleared after the first non-clamped InputCommand following the decrease.
@@ -152,6 +164,120 @@ namespace xpTURN.Klotho.Core
 
         private ISimulation _simulation;
         private bool _worldInitInProgress;
+
+        /// <summary>
+        /// The registered sliced-rebake driver, or null when the game does not use one.
+        ///
+        /// <para><b>Resolved in <c>Initialize</c>.</b> Systems are registered by the session or the
+        /// room manager BEFORE the engine is initialized on every path, so the lookup always finds
+        /// one. A game that registers the driver AFTER Initialize is simply not self-wired, and that
+        /// precondition is pinned by a test rather than defended at runtime.</para>
+        ///
+        /// <para><b>Initialize can run more than once.</b> <c>Stop</c> clears the re-entry guard and
+        /// the reconnect path uses that — so this re-resolves each time rather than assuming a single
+        /// call. Re-resolving is also what keeps it correct if a different simulation is ever handed
+        /// in. What must NOT repeat is the claim: see <see cref="ResolveNavRebakeDriver"/>.</para>
+        ///
+        /// <para><b>Opt-in is the registration itself.</b> Register the driver and the engine paces
+        /// its slices; do not, and every one of these points is a null check. There is no opt-out —
+        /// a game that wants to pace slices itself no longer can.</para>
+        /// </summary>
+        private xpTURN.Klotho.Deterministic.Navigation.FPNavMeshRebakeDriver _navRebakeDriver;
+        private xpTURN.Klotho.Deterministic.Navigation.INavGraphPreparer _navGraphPreparer;
+
+        /// <summary>
+        /// Finds the driver and takes the heartbeat claim. Called from both <c>Initialize</c> bodies.
+        ///
+        /// <para><b>The claim's return value is deliberately ignored.</b> The engine advances either
+        /// way (see <c>Update</c>). Claiming still matters for two reasons: a game asking for it is
+        /// refused, which is how a legacy manual wiring declines to subscribe; and the driver's
+        /// <c>HeartbeatClaimAttempts</c>/<c>SliceHeartbeatWired</c> counters stay meaningful — with
+        /// nobody claiming they would read 0/false and a live match would lose the only signal that
+        /// says whether pacing is wired at all.</para>
+        ///
+        /// <para>Claiming HERE is also what makes double-advance structurally impossible: Initialize
+        /// runs before <c>OnInitializeWorld</c>, so the engine holds the claim before any game door
+        /// can ask for it.</para>
+        /// </summary>
+        private void ResolveNavRebakeDriver()
+        {
+            var resolved = (_simulation as xpTURN.Klotho.ECS.EcsSimulation)
+                ?.GetSystem<xpTURN.Klotho.Deterministic.Navigation.FPNavMeshRebakeDriver>();
+
+            // Same driver as before — a reconnect (Stop then Initialize) lands here. Claiming again
+            // would be harmless to behaviour and wrong for READING one: the claim counter is how a
+            // live match tells "the engine owns pacing" (1) from "a game is still wiring it by hand"
+            // (2), and a reconnect bumping it turns a healthy peer into a false positive.
+            if (ReferenceEquals(resolved, _navRebakeDriver))
+                return;
+
+            _navRebakeDriver = resolved;
+            if (_navRebakeDriver == null)
+            {
+                _navGraphPreparer = null;
+                return;
+            }
+
+            // Resolved beside the driver because it is only useful beside the driver: what it
+            // prepares against is the mesh the driver is about to install. Absent on most games —
+            // the seam does nothing unless a navigation system installs an abstract graph — and
+            // absent is silent, unlike the fingerprint sources below, because nothing is lost when
+            // it is missing. A swap just pays for the derivation on the tick, as it always did.
+            _navGraphPreparer = (_simulation as xpTURN.Klotho.ECS.EcsSimulation)
+                ?.GetSystem<xpTURN.Klotho.Deterministic.Navigation.INavGraphPreparer>();
+
+            _navRebakeDriver.TryClaimSliceHeartbeat();
+            _logger?.KInformation(
+                $"[KlothoEngine] nav rebake driver self-wired: frame pacing and derivative " +
+                $"corrections are the engine's from here");
+            WarnOnUnfoldedRebakeInputs();
+        }
+
+        /// <summary>
+        /// Reports the fingerprint sources a rebaking game is missing, once, where the driver is
+        /// resolved.
+        ///
+        /// <para><b>Why the engine says this at all.</b> Registering the driver is now the whole
+        /// wiring, so the one remaining thing a game can forget leaves no trace: the state hash
+        /// covers components, and neither the mesh a rebake installed nor the table it was carved
+        /// from is a component. Both hooks are OPTIONAL and the static fingerprint folds 0 for a
+        /// missing one — so an omission looks exactly like a game that has nothing to fold, and the
+        /// peer it disagrees with never says so either.</para>
+        ///
+        /// <para><b>Only for a game that rebakes.</b> A static navmesh cannot drift from a shape
+        /// table it never reads, and a warning that a reader cannot act on is a warning they learn to
+        /// scroll past — which would cost the ones below their meaning.</para>
+        ///
+        /// <para><b>A warning, not an error.</b> Nothing has diverged here; what is missing is the
+        /// net that would report it if it did. Live-match judgement treats a driver <c>KError</c> as
+        /// a stop condition, and promoting this would make every game that folds these inputs
+        /// somewhere else unjudgeable.</para>
+        /// </summary>
+        private void WarnOnUnfoldedRebakeInputs()
+        {
+            var ecs = _simulation as xpTURN.Klotho.ECS.EcsSimulation;
+            if (ecs == null)
+                return;
+
+            if (ecs.GetSystem<xpTURN.Klotho.Deterministic.Navigation.INavFingerprintSource>() == null)
+                _logger?.KWarning(
+                    $"[KlothoEngine] a nav rebake driver is registered but no INavFingerprintSource " +
+                    $"is — the installed mesh is then absent from the static environment " +
+                    $"fingerprint, so a rebake that ran on one peer and not the other stays " +
+                    $"invisible (the state hash covers components, not the mesh). " +
+                    $"FPNavAgentSystem implements it; registering the agent system is usually all " +
+                    $"this takes");
+
+            if (ecs.GetSystem<xpTURN.Klotho.ECS.IGameFingerprintSource>() == null)
+                _logger?.KWarning(
+                    $"[KlothoEngine] a nav rebake driver is registered but no IGameFingerprintSource " +
+                    $"is — the inputs that DECIDE the mesh (the shape catalog a placement indexes " +
+                    $"into, the delay that picks its tick) are outside every hash, so two builds " +
+                    $"that disagree about them carve different meshes from identical commands. Fold " +
+                    $"them into GetGameFingerprint. If you check them at load through the match " +
+                    $"config instead, this line is a known false positive");
+        }
+
         public ISimulation Simulation => _simulation;
         public IKLogger Logger => _logger;
 
@@ -207,6 +333,8 @@ namespace xpTURN.Klotho.Core
         private int _lastVerifiedTick = -1;
         private int _lastBatchedTick = -1;
         private readonly List<int> _activePlayerIds = new List<int>();
+        // _activePlayerIds without the late joiners whose join tick is after the tick asked for (RosterAt).
+        private readonly List<int> _rosterAtTickCache = new List<int>();
 
         private readonly List<ICommand> _pendingCommands = new List<ICommand>();
         // Per-tick stashed hashes: state hash + command digest of the executed set. The command digest
@@ -254,12 +382,15 @@ namespace xpTURN.Klotho.Core
 
         private DynamicInputDelayPolicy _dynamicInputDelayPolicy;
         private ReliableCommandTracker _reliableTracker;
+        private readonly Dictionary<int, int> _reliableHighWaterScratch = new Dictionary<int, int>();
+        private readonly Dictionary<int, int> _sentReliablePerTick = new Dictionary<int, int>();
+        private readonly List<int> _sentReliableTicksToRemove = new List<int>();
 
         private EventBuffer _eventBuffer;
         private EventCollector _eventCollector;
         private EventDispatcher _dispatcher;
 
-#if DEVELOPMENT_BUILD || UNITY_EDITOR
+#if DEBUG || UNITY_EDITOR
         private long _lastTickWallMs;
 
         // Diagnostic — throttled chain-stall log.
@@ -289,7 +420,17 @@ namespace xpTURN.Klotho.Core
         // Render time used to smoothly track the Verified timeline.
         // _lastVerifiedTick jumps discontinuously per network batch, so using it directly for alpha causes
         // misalignment between interpolation source frame swaps and alpha reset timing, producing jitter.
-        // Advance a separate render time by wall-clock and clamp it with an upper bound based on _lastVerifiedTick.
+        // Advance a separate render time by wall-clock and clamp it with an upper bound based on _lastVerifiedTick:
+        // VerifiedBaseTick <= max(0, _lastVerifiedTick - 1), so the interpolator's two endpoints
+        // (base, base + 1) are both Verified. See the clamp at the end of AdvanceVerifiedRenderTime.
+        //
+        // Deliberately NOT reset by Stop(), even though Stop() clears _initialized and so allows the same
+        // engine instance to run a second session. The seeding branch is skipped on that session's first
+        // frame (Initialized is still true) and drift is computed against the previous session's render
+        // time — but the >10-tick snap guard fires inside the SAME AdvanceVerifiedRenderTime call, ahead of
+        // any RenderClock read, so VerifiedBaseTick is never wrong for even one frame. The only residue is
+        // that frame's _verifiedRenderTimescale, computed before the snap and clamped to [0.5, 2.0]. A
+        // reset would therefore add a state-clearing path for no observable gain.
         private double _verifiedRenderTimeMs;
         private bool   _verifiedRenderTimeInitialized;
         // Drift-proportional render timescale computed by AdvanceVerifiedRenderTime, exposed via
@@ -377,7 +518,9 @@ namespace xpTURN.Klotho.Core
             else if (timescale > 2.0f) timescale = 2.0f;
 
             // Expose the smooth-converge multiplier. NOTE: this is the per-frame
-            // [0.5,2.0] convergence rate; it does NOT reflect the >10-tick instant snap below.
+            // [0.5,2.0] convergence rate; it is the requested rate, not the effective one -- it reflects
+            // neither the >10-tick instant snap nor the verified-boundary clamp below, both of which can
+            // discard part or all of this frame's advance.
             _verifiedRenderTimescale = timescale;
 
             _verifiedRenderTimeMs += deltaTime * 1000.0 * timescale;
@@ -389,7 +532,94 @@ namespace xpTURN.Klotho.Core
             {
                 _verifiedRenderTimeMs = targetTimeMs;
             }
+
+            // Verified-boundary clamp, enforcing VerifiedBaseTick <= max(0, _lastVerifiedTick - 1).
+            // The -1 is derived, not a fudge factor: the snapshot interpolator lerps frame `base` against
+            // frame `base + 1`, so both endpoints are Verified only while base + 1 <= _lastVerifiedTick.
+            // Without this, a positive drift of >= InterpolationDelayTicks (target sits delay ticks behind
+            // _lastVerifiedTick, so that is exactly when base reaches it) pushes base past the verified
+            // boundary and FrameRingBuffer.HasFrame hands back predicted, rollback-mutable snapshots
+            // without complaint -- it has no notion of verified. The view then renders prediction on the
+            // path that exists precisely to avoid it, and silently: the frames are present, so the
+            // interpolator's missing-frame fallback never engages.
+            //
+            // Clamping this scalar rather than the derived base is what keeps base and alpha coherent:
+            // the RenderClock getter reads them as the quotient and remainder of this one value, so
+            // clamping base alone would leave alpha describing a different instant.
+            //
+            // Placed AFTER the snap deliberately. The snap's result (targetTimeMs) is always within this
+            // bound because InterpolationDelayTicks >= 1 is validated (SimulationConfigExtensions), so the
+            // clamp never undoes it -- while the snap stays reachable for frame hitches long enough to
+            // overshoot by >10 ticks in one step. Snap = disaster recovery, clamp = steady-state invariant.
+            //
+            // At _lastVerifiedTick == 0 the max(0, ...) floor breaks the derivation: only one Verified
+            // frame exists, so base + 1 cannot be Verified either way. That one-tick session-start
+            // exposure is accepted; closing it needs an interpolator-side check, not a clock change.
+            double verifiedBoundMs = (double)Math.Max(0, _lastVerifiedTick - 1) * tickMs;
+#if DEBUG || UNITY_EDITOR
+            // Before the write, so the trace sees how far past the bound this frame actually reached.
+            TraceVerifiedClamp(_verifiedRenderTimeMs, verifiedBoundMs, targetTimeMs, tickMs);
+#endif
+            if (_verifiedRenderTimeMs > verifiedBoundMs)
+            {
+                _verifiedRenderTimeMs = verifiedBoundMs;
+            }
         }
+
+#if DEBUG || UNITY_EDITOR
+        // Verified-boundary clamp instrumentation.
+        //
+        // The clamp is silent by design: it discards part of a frame's advance and leaves no trace, so
+        // a session log can tell you the match never desynced while saying nothing about whether the
+        // render clock spent it pinned to the bound. That is the one measurement that decides
+        // InterpolationDelayTicks, because the slack the clamp works against is exactly (delay - 1) ticks.
+        //
+        // Reported cumulatively, so the newest line IS the running total -- no window arithmetic, and a
+        // session that ends between lines still leaves a usable summary. peakDrift is the number to read
+        // against slack: it is how far drift got past the target, so a peak below the slack means the
+        // clamp never had to engage and a peak above it says how much more delay would have absorbed.
+        private long   _clampFrames;
+        private long   _clampEngagedFrames;
+        private long   _clampLastLogFrame;
+        private double _clampHeldMs;
+        private double _clampWorstOvershootMs;
+        private double _clampPeakDriftTicks;
+
+        // ~10s at 60fps. Frequent enough to show a trend across a match, sparse enough not to drown the log.
+        private const int ClampTraceIntervalFrames = 600;
+
+        private void TraceVerifiedClamp(double renderTimeMs, double boundMs, double targetTimeMs, int tickMs)
+        {
+            // Only the SD client and the spectator actually consume VerifiedBaseTick (EntityViewFactory
+            // hands EnableSnapshotInterpolation to nobody else), so measuring anywhere else is noise in
+            // a log someone has to read. The server in particular keeps _lastVerifiedTick at CurrentTick,
+            // which makes its render clock meaningless rather than merely uninteresting.
+            if (IsServer || _isReplayMode) return;
+
+            _clampFrames++;
+
+            double driftTicks = (renderTimeMs - targetTimeMs) / tickMs;
+            if (driftTicks > _clampPeakDriftTicks) _clampPeakDriftTicks = driftTicks;
+
+            double overshootMs = renderTimeMs - boundMs;
+            if (overshootMs > 0)
+            {
+                _clampEngagedFrames++;
+                _clampHeldMs += overshootMs;
+                if (overshootMs > _clampWorstOvershootMs) _clampWorstOvershootMs = overshootMs;
+            }
+
+            if (_clampFrames - _clampLastLogFrame < ClampTraceIntervalFrames) return;
+            _clampLastLogFrame = _clampFrames;
+
+            double engagedPct = (double)_clampEngagedFrames / _clampFrames * 100.0;
+            _logger?.KInformation(
+                $"[RenderClock][Clamp] frames={_clampFrames} engaged={_clampEngagedFrames} ({engagedPct:F1}%) " +
+                $"held={_clampHeldMs:F0}ms worst={_clampWorstOvershootMs:F1}ms " +
+                $"peakDrift={_clampPeakDriftTicks:F2}tk slack={_simConfig.InterpolationDelayTicks - 1}tk " +
+                $"tick={tickMs}ms");
+        }
+#endif
 
         public FrameRef VerifiedFrame
         {
@@ -471,9 +701,9 @@ namespace xpTURN.Klotho.Core
 
             if (_simulation is not ECS.EcsSimulation ecsSim) return;
 
-            // Lazy-allocate after maxEntities is determined on the first Update entry.
+            // Lazy-allocate on the first Update entry, on the simulation's own layout.
             if (_puPFrame == null)
-                _puPFrame = new ECS.Frame(ecsSim.Frame.MaxEntities, _logger);
+                _puPFrame = new ECS.Frame(ecsSim.Layout, _logger);
 
             _puPFrame.CopyFrom(ecsSim.Frame);
             _previousUpdateTick = CurrentTick;
@@ -517,8 +747,42 @@ namespace xpTURN.Klotho.Core
         // interface change so existing network-service mocks are unaffected. Every P2P peer holds the same
         // signed bytes, so seeding the world from them in OnInitializeWorld is deterministic across peers.
         public byte[] GetPlayerEntitlement(int playerId)
-            => _serverDrivenNetwork?.GetPlayerEntitlement(playerId)
-               ?? (_networkService as KlothoNetworkService)?.GetPlayerEntitlement(playerId);
+        {
+            // A network service that answers `null` has ANSWERED — that player was issued nothing. Chaining
+            // with `??` would treat that as "no answer" and fall through to the replay table, so a live
+            // match could seed a player from bytes the authority did not give them. The fallback is for
+            // sessions with nobody to ask, not for empty answers.
+            if (_serverDrivenNetwork != null)
+                return _serverDrivenNetwork.GetPlayerEntitlement(playerId);
+            if (_networkService is KlothoNetworkService p2pNetwork)
+                return p2pNetwork.GetPlayerEntitlement(playerId);
+            return ReplayEntitlementOf(playerId);
+        }
+
+        /// <summary>
+        /// Per-player verified data recovered from a replay, used only when no network service can answer.
+        ///
+        /// <para><b>The order above is the contract.</b> Network first, this last. Reversed, a LIVE match
+        /// would read an empty table and seed tick 0 as though nothing had been issued — the game breaks,
+        /// not the verifier, and it does so quietly. This table is populated only on the replay path, so in
+        /// a live session it is null and the null-coalescing chain never reaches it.</para>
+        ///
+        /// <para>Filled from the file's roster-parallel record at StartReplay, and extended at each join
+        /// tick from the join command that carries the joiner's bytes.</para>
+        /// </summary>
+        private Dictionary<int, byte[]> _replayEntitlements;
+
+        private byte[] ReplayEntitlementOf(int playerId)
+            => _replayEntitlements != null && _replayEntitlements.TryGetValue(playerId, out var bytes)
+                ? bytes
+                : null;
+
+        /// <summary>Records one player's verified data recovered from the replay stream (join tick).</summary>
+        internal void SetReplayEntitlement(int playerId, byte[] entitlement)
+        {
+            if (entitlement == null || entitlement.Length == 0) return;
+            (_replayEntitlements ??= new Dictionary<int, byte[]>())[playerId] = entitlement;
+        }
 
         /// <summary>
         /// Gets per-player custom data. Returns false if not yet received.
@@ -626,6 +890,8 @@ namespace xpTURN.Klotho.Core
 
             // Authoritative callers (server / P2P host) fail fast on invalid config;
             // non-authoritative callers (SD client / P2P guest) log and proceed to tolerate cross-version skew.
+            // IsHost is not yet true for a P2P host here (CreateRoom sets it), so the host's own fail-fast
+            // lives in KlothoSessionFlow.StartHost — this branch only catches an already-hosting caller.
             bool isAuthoritative = networkService.IsHost
                 || (networkService is IServerDrivenNetworkService sdn && sdn.IsServer);
             if (isAuthoritative)
@@ -641,6 +907,7 @@ namespace xpTURN.Klotho.Core
             _simulation = simulation;
             _networkService = networkService;
             _logger = logger;
+            ResolveNavRebakeDriver();
             _dispatcher = new EventDispatcher(logger, _simConfig.EventDispatchWarnMs);
 
             if (_simConfig.Mode == NetworkMode.ServerDriven && _simConfig.InputDelayTicks < 2)
@@ -658,7 +925,7 @@ namespace xpTURN.Klotho.Core
             for (int i = 0; i < networkService.Players.Count; i++)
                 _activePlayerIds.Add(networkService.Players[i].PlayerId);
 
-#if DEVELOPMENT_BUILD || UNITY_EDITOR
+#if DEBUG || UNITY_EDITOR
             // Diagnostic — roster snapshot at Initialize.
             {
                 var sb = new System.Text.StringBuilder();
@@ -724,6 +991,14 @@ namespace xpTURN.Klotho.Core
             }
 
             _simulation.OnPlayerJoinedNotification += HandlePlayerJoinedNotification;
+            // Adopts the joiner's verified data from the join command, before the notification above seeds
+            // the world from it. Subscribed here AND on the callbacks overload that replay takes — the two
+            // shapes a session's engine comes in. NOT in the bare overload: the spectator takes that one
+            // and builds its world from full states, never from a command stream. On this path the network
+            // service answers first (see GetPlayerEntitlement's order contract), so the table it fills is
+            // one nobody reads — deliberately, so both paths can wire the same way.
+            if (_simulation is xpTURN.Klotho.ECS.EcsSimulation ecsForJoinData)
+                ecsForJoinData.OnPlayerJoinedEntitlement += SetReplayEntitlement;
             _simulation.Initialize();
 
             // Arm the diagnostic hash-history ring when configured. Diagnostic-only and local, so it
@@ -760,6 +1035,7 @@ namespace xpTURN.Klotho.Core
 
             _reliableTracker = new ReliableCommandTracker(this, _logger);
             _reliableTracker.Attach();
+            _sentReliablePerTick.Clear();
 
             State = KlothoState.WaitingForPlayers;
         }
@@ -787,6 +1063,21 @@ namespace xpTURN.Klotho.Core
             _viewCallbacks = viewCallbacks;
             _commandSender = new CommandSender(this);
             Initialize(simulation, logger);
+
+            // The join tick, for a session that has no network service to ask — replay. Mirrors the pair
+            // the network overload sets: a recorded PlayerJoinCommand re-executes on playback, its carried
+            // entitlement is adopted first, then the notification creates the participant slot and hands
+            // the joiner to the game (OnPlayerJoinedWorld). Without these a replayed late-joiner gets no
+            // slot and no join-time seed: the recording is correct and nobody reads it, which diverges the
+            // whole playback from the join tick on and is invisible to a result comparison.
+            //
+            // AFTER the delegating call on purpose: _simulation is assigned in THAT body, so subscribing
+            // beside _simulationCallbacks above would dereference null. Ordering against
+            // _simulation.Initialize() does not matter (it clears the frame, not C# events, and no tick
+            // runs in between) — the network overload subscribes before it only because it can.
+            _simulation.OnPlayerJoinedNotification += HandlePlayerJoinedNotification;
+            if (_simulation is xpTURN.Klotho.ECS.EcsSimulation ecsForJoin)
+                ecsForJoin.OnPlayerJoinedEntitlement += SetReplayEntitlement;
         }
 
         public void Initialize(ISimulation simulation, IKLogger logger)
@@ -797,6 +1088,7 @@ namespace xpTURN.Klotho.Core
 
             _simulation = simulation;
             _logger = logger;
+            ResolveNavRebakeDriver();
             (_inputBuffer as InputBuffer)?.SetLogger(logger);
 
             _simulation.Initialize();
@@ -813,11 +1105,102 @@ namespace xpTURN.Klotho.Core
             // outstanding handles stay 0 and the tick hook is effectively no-op.
             _reliableTracker = new ReliableCommandTracker(this, _logger);
             _reliableTracker.Attach();
+            _sentReliablePerTick.Clear();
         }
+
+        /// <summary>
+        /// Whether <see cref="Start()"/> begins recording a replay. Default true — the recording is
+        /// what the replay file and the tick-0 snapshot injection are made of, so this is opt-out.
+        /// Per-peer and not wire-borne: it decides only what this machine keeps in memory.
+        /// Set from <c>KlothoSessionSetup.EnableReplayRecording</c> in KlothoSession.Create.
+        ///
+        /// <para>Only <see cref="Start()"/> reads it. The spectator engine never goes through Start
+        /// (StartSpectator sets Running directly and never records), so there is no second site to
+        /// keep in sync — unlike <see cref="AllowLayoutMismatch"/>.</para>
+        /// </summary>
+        public bool EnableReplayRecording { get; set; } = true;
 
         public void Start()
         {
-            Start(enableRecording: true);
+            Start(enableRecording: EnableReplayRecording);
+        }
+
+        /// <summary>
+        /// Builds the tick-0 world: participant slots, the seed singleton, the match-end singleton, the
+        /// game's OnInitializeWorld, and the navmesh correction that has to land before anything samples
+        /// a derivative of it.
+        ///
+        /// <para>The ORDER here is state-hash input — entities are created in it, so two peers that run
+        /// these steps in a different sequence disagree from tick 0. That is why replay reconstruction
+        /// calls THIS method instead of repeating the sequence: a second copy would be correct until the
+        /// day someone edits one of them, and the symptom would be a verifier calling an honest client a
+        /// cheat.</para>
+        ///
+        /// <para>Deliberately NOT included: the input-delay prefill that precedes this in Start(). That
+        /// fills the input buffer rather than the frame, so it is outside the state hash — and on the
+        /// replay path the replay player drives input, where a prefill would do harm.</para>
+        ///
+        /// <para>SD clients never call this: their initial state arrives as a server FullState.</para>
+        /// </summary>
+        private void BuildInitialWorld()
+        {
+            // Engine writes deterministic participant slots into the frame
+            // before any game-specific world setup runs.
+            if (_simulation is xpTURN.Klotho.ECS.EcsSimulation ecsSim)
+            {
+                var frame = ecsSim.Frame;
+                for (int i = 0; i < _activePlayerIds.Count; i++)
+                {
+                    var slotEntity = frame.CreateEntity();
+                    frame.Add(slotEntity, new xpTURN.Klotho.ECS.SessionParticipantComponent
+                    {
+                        PlayerId = _activePlayerIds[i],
+                    });
+                }
+
+                // Singleton seed entity — zero-extend cast normalizes negative int seeds to a stable ulong.
+                var seedEntity = frame.CreateEntity();
+                frame.Add(seedEntity, new xpTURN.Klotho.ECS.RandomSeedComponent
+                {
+                    Seed = (ulong)(uint)_randomSeed,
+                });
+
+                // Singleton match-end state — created here in the fixed deterministic
+                // entity-creation order (participants → seed → matchEnd) so the state hash matches
+                // across peers. The game's match-end system writes {Ended, Winner, Reason}; the engine
+                // reads it (IsMatchEndedState / GetActiveMatchEnd) at resync/restore boundaries.
+                // SD clients skip this block (!isSdClient) and receive the singleton via FullState.
+                var matchEndEntity = frame.CreateEntity();
+                frame.Add(matchEndEntity, new xpTURN.Klotho.ECS.MatchEndStateComponent());
+            }
+
+            _worldInitInProgress = true;
+            try { _simulationCallbacks?.OnInitializeWorld(this); }
+            finally { _worldInitInProgress = false; }
+
+            // Establish the navmesh invariant BEFORE anything samples a derivative of it, and
+            // note the position: after world init, so the driver sees the buildings a map may
+            // have pre-placed, and before both the static fingerprint below and the initial
+            // FullState broadcast that follows.
+            //
+            // The driver guarantees installed == Bake(f(frame)) from the start of every EXECUTED
+            // tick. World init is the one window that guarantee has never covered: the initial
+            // FullState — and the fingerprint it carries — goes out after this point and before
+            // tick 0 ever runs. Without this the peer's derivative there is still the LOADED
+            // mesh, which is the same walkable region as Bake({}) but not the same triangulation
+            // (measured in the field: 0x21D6… vs 0xDF40…), so a client that applies that state
+            // and corrects itself gets blamed for a static-environment mismatch for being right.
+            //
+            // Net cost is zero: this MOVES the match-start rebake that tick 0 already paid for,
+            // and tick 0 then sees the tag match and skips.
+            //
+            // SD clients skip this whole block (the !isSdClient gate at the call site) and do not need it — their
+            // window is closed by the same correction on the full-state apply path.
+            if (_navRebakeDriver != null && _simulation is xpTURN.Klotho.ECS.EcsSimulation ecsInit)
+            {
+                var initFrame = ecsInit.Frame;
+                _navRebakeDriver.CorrectNow(ref initFrame);
+            }
         }
 
         public void Start(bool enableRecording)
@@ -890,39 +1273,7 @@ namespace xpTURN.Klotho.Core
 #endif
             if (!isSdClient)
             {
-                // Engine writes deterministic participant slots into the frame
-                // before any game-specific world setup runs.
-                if (_simulation is xpTURN.Klotho.ECS.EcsSimulation ecsSim)
-                {
-                    var frame = ecsSim.Frame;
-                    for (int i = 0; i < _activePlayerIds.Count; i++)
-                    {
-                        var slotEntity = frame.CreateEntity();
-                        frame.Add(slotEntity, new xpTURN.Klotho.ECS.SessionParticipantComponent
-                        {
-                            PlayerId = _activePlayerIds[i],
-                        });
-                    }
-
-                    // Singleton seed entity — zero-extend cast normalizes negative int seeds to a stable ulong.
-                    var seedEntity = frame.CreateEntity();
-                    frame.Add(seedEntity, new xpTURN.Klotho.ECS.RandomSeedComponent
-                    {
-                        Seed = (ulong)(uint)_randomSeed,
-                    });
-
-                    // Singleton match-end state — created here in the fixed deterministic
-                    // entity-creation order (participants → seed → matchEnd) so the state hash matches
-                    // across peers. The game's match-end system writes {Ended, Winner, Reason}; the engine
-                    // reads it (IsMatchEndedState / GetActiveMatchEnd) at resync/restore boundaries.
-                    // SD clients skip this block (!isSdClient) and receive the singleton via FullState.
-                    var matchEndEntity = frame.CreateEntity();
-                    frame.Add(matchEndEntity, new xpTURN.Klotho.ECS.MatchEndStateComponent());
-                }
-
-                _worldInitInProgress = true;
-                try { _simulationCallbacks?.OnInitializeWorld(this); }
-                finally { _worldInitInProgress = false; }
+                BuildInitialWorld();
 
                 // One-time static geometry fingerprint. Gated to non-SD-client peers: the SD client
                 // has no static loaded yet here (it arrives via Initial FullState), so logging it now
@@ -930,11 +1281,43 @@ namespace xpTURN.Klotho.Core
                 (_simulation as xpTURN.Klotho.ECS.EcsSimulation)?.LogStaticFingerprint(_logger, "boot");
             }
 
+            // Component-registry fingerprint. Logged on EVERY peer (no SD gate: the registry is
+            // frozen before any state arrives) because the registered type SET is state-hash input —
+            // Frame.CalculateHash folds every type, including empty ones. Two peers that differ here
+            // can never agree on a state hash, so this line is the first thing to compare when a
+            // hash mismatch shows up. Editor vs player build is the classic case: Editor-only test
+            // assemblies contribute components a player build does not have.
+            _logger?.KInformation(
+                $"[KlothoEngine][Registry] boot: types={GetLocalLayoutTypeCount()} " +
+                $"cleanup={GetLocalCleanupTypeCount()} " +
+                $"fp=0x{GetLocalLayoutFingerprint():X16}");
+
             SaveSnapshot(0);
 
             if (enableRecording && !_isReplayMode)
             {
                 _replaySystem.StartRecording(_activePlayerIds.Count, _simConfig, _randomSeed);
+
+                // The roster the tick-0 world was built from — recorded ONLY when this peer built it.
+                // An SD client's initial state comes from the server, and its own roster order is not
+                // evidence of the order the server created participants in, so it records none. That makes
+                // "roster present" mean "reconstructable" with no extra flag (see IReplayMetadata).
+                //
+                // After StartRecording on purpose: recording onto a live ReplayData needs no pending buffer.
+                if (!isSdClient)
+                {
+                    _replaySystem.SetInitialRoster(_activePlayerIds);
+
+                    // The per-player verified data this peer's tick-0 world was built from, in the SAME
+                    // order — walked from the roster rather than copied from the network service's own
+                    // list, so the parallelism is structural instead of two lists that happen to agree.
+                    // Without it, a rebuild reads "nothing was issued" and seeds a different world whose
+                    // entity and component counts match, which reads as a determinism bug.
+                    var entitlements = new byte[_activePlayerIds.Count][];
+                    for (int i = 0; i < _activePlayerIds.Count; i++)
+                        entitlements[i] = GetPlayerEntitlement(_activePlayerIds[i]);
+                    _replaySystem.SetInitialEntitlements(entitlements);
+                }
             }
 
             // SD server defers Running until all players ack initial FullState (or timeout) — see MarkBootstrapComplete.
@@ -971,6 +1354,28 @@ namespace xpTURN.Klotho.Core
             _logger?.KInformation($"[KlothoEngine][SD] Bootstrap timeout resync: peerId={peerId}, tick={_cachedFullStateTick}, size={_cachedFullState.Length}");
         }
 
+        /// <summary>
+        /// Fires once per <see cref="Update"/>, before any per-mode branch — the one place a host
+        /// can advance FRAME-paced work and know it runs exactly once per frame in every mode.
+        ///
+        /// <para><b>Why an event rather than a callback interface.</b> The dedicated server never
+        /// receives an <c>IViewCallbacks</c>, and most test harnesses construct the engine through
+        /// the three-argument <c>Initialize</c> and so have no <c>ISimulationCallbacks</c> either.
+        /// A hook on either of those would silently do nothing in exactly the paths that need
+        /// covering. Subscribers reach this through the engine they already hold — the server via
+        /// <c>RoomManagerConfig.OnRoomCreated</c>, a client via its session, a test directly.</para>
+        ///
+        /// <para><b>Contract: do not touch simulation state.</b> A frame is not a tick. The tick
+        /// loop may execute the same tick many times (rollback re-execution) and may execute none
+        /// at all, so anything written here would not be re-executed with the frame and would
+        /// diverge. This is for peer-local derived work — advancing a sliced rebake, warming a
+        /// cache — and the sliced rebake is why it exists: its progress cursor is derived state
+        /// precisely so that it can be paced by frames instead of ticks.</para>
+        ///
+        /// <para>Exceptions are caught and logged, not propagated.</para>
+        /// </summary>
+        public event Action<float> OnFrameBoundary;
+
         public void Update(float deltaTime)
         {
             // PuP snapshot capture. Run exactly once immediately on Update entry, before any simulation logic.
@@ -979,6 +1384,58 @@ namespace xpTURN.Klotho.Core
 
             // Advance the Verified render timeline by wall-clock. Run once before per-mode early returns.
             AdvanceVerifiedRenderTime(deltaTime);
+
+            // Frame-paced host work. Same placement rule as the two calls above — once per Update,
+            // ahead of every per-mode early return — because that is what makes it once per FRAME
+            // in every mode. A throwing subscriber is contained: this point is on every mode's
+            // path, so letting it escape would take the session down with it.
+            if (OnFrameBoundary != null)
+            {
+                try
+                {
+                    OnFrameBoundary(deltaTime);
+                }
+                catch (Exception ex)
+                {
+                    _logger?.KError($"[KlothoEngine] OnFrameBoundary subscriber threw — ignored: {ex.Message}\n{ex.StackTrace}");
+                }
+            }
+
+            // Frame pacing for a sliced navmesh rebake. Same placement rule as the event above — once
+            // per Update, ahead of every per-mode early return — because that is what makes it once
+            // per FRAME in every mode, including the server-driven client that never runs world init.
+            //
+            // Called directly rather than through the event: the driver lives in Deterministic/,
+            // which does not know this type, so it cannot subscribe itself, and leaving the
+            // subscription to the game is what let a whole host miss it for an entire release.
+            //
+            // Outside the try above, and that is not an oversight. The driver contains its own slice
+            // faults (it drops the task and reports on the next tick), so nothing should escape here
+            // — if something does it is a defect in that containment, and swallowing it a second time
+            // would hide the one path that is supposed to be exception-free.
+            _navRebakeDriver?.AdvanceSlice(deltaTime);
+
+            // And, on the same frame boundary, build whatever that mesh will make the navigation
+            // system rebuild — for the same reason the line above is here rather than in the game:
+            // work that must happen when a mesh goes live but need not happen ON the tick. Missing
+            // it is invisible (a tick merely costs more), which is exactly why it is not left to a
+            // game to remember. Null mesh, live mesh and the same mesh many frames running are all
+            // no-ops, so this is unconditional on purpose.
+            if (_navGraphPreparer != null && _navRebakeDriver != null)
+                _navGraphPreparer.PrepareAbstractGraphFor(_navRebakeDriver.PeekPreparedMesh);
+
+            // Drop last frame's rollback deltas. Same placement rule as the calls above — once per Update,
+            // ahead of every per-mode early return — and here that rule is load-bearing rather than tidy:
+            // the views that consume these read them in LateUpdate, which runs whether or not the engine
+            // reached its tick loop. Left below the early returns, a frame that returns at Paused, at the
+            // late-join catch-up, or before the transport exists keeps publishing the previous frame's
+            // delta, and ErrorVisualState.Tick adds it to the accumulator again every frame until the
+            // total crosses the teleport threshold and snaps — a drift-then-snap loop for as long as the
+            // stall lasts. The catch-up window is the long one (seconds), not Paused.
+            //
+            // Only the clear moves up. PublishPendingResyncDeltas stays behind the transport pump, and the
+            // two must NOT be fused into one call: see the publish site below.
+            ClearErrorDeltas();
 
             // Spectator mode: skip ordinary tick processing and update only the spectator system.
             if (_isSpectatorMode)
@@ -1029,6 +1486,17 @@ namespace xpTURN.Klotho.Core
                 return;
             }
 
+            // Publish the resync deltas parked by a FullState that arrived in this frame's poll. This must
+            // stay AFTER _networkService.Update() above, which is the pump — it calls transport.PollEvents
+            // itself. Where the handler actually runs differs by adapter: Unity's driver polls only while
+            // no session is attached, so the FullState lands inside this Update a few lines up, while
+            // Godot's driver polls unconditionally before it calls Session.Update, so there it has already
+            // landed. Publishing after the pump is correct for both; moving this call up to sit with the
+            // clear would, on the Unity ordering, run it before the parking and delay every resync
+            // correction by a whole frame — the one frame the view renders the jump raw, which is the
+            // exact symptom the parking exists to remove. The pair is not fused.
+            PublishPendingResyncDeltas();
+
             // During Resync, halt tick progression and only check the timeout.
             if (_resyncState == ResyncState.Requested)
             {
@@ -1036,9 +1504,11 @@ namespace xpTURN.Klotho.Core
                 return;
             }
 
+            bool followTick = TakeFollowWindowTick(deltaTime);
+
             _accumulator += deltaTime * 1000f; // accumulate in ms
 
-#if DEVELOPMENT_BUILD || UNITY_EDITOR
+#if DEBUG || UNITY_EDITOR
             if (_simConfig.TickDriftWarnMultiplier > 0)
             {
                 float maxAccumulator = _simConfig.TickIntervalMs * MAX_TICKS_PER_UPDATE;
@@ -1084,7 +1554,12 @@ namespace xpTURN.Klotho.Core
                         _logger?.KWarning($"[KlothoEngine] TimeSync: Tick skip at tick {CurrentTick} (accumulator {before:F1}ms → {_accumulator:F1}ms, waitMs={waitMs:F1}, budget={_throttleBudget})");
                     }
                     if (_throttleBudget <= 0)
+                    {
                         _throttleNeedsTick = true;
+                        // The next engagement reads only samples taken after this wait. The means lag the true
+                        // advantage, so re-arming on them overshoots past zero — between two peers, without end.
+                        _timeSync.ResetAdvantageSamples();
+                    }
                 }
                 else if (waitFrames == 0)
                 {
@@ -1095,11 +1570,20 @@ namespace xpTURN.Klotho.Core
                 }
             }
 
+            // The follow window's tick rides on top of the accumulator and past the DEBUG clamp, so both builds run it alike.
+            int plannedTicks = 0, tickBeforeLoop = 0;
+            if (followTick)
+            {
+                plannedTicks = (int)(_accumulator / _simConfig.TickIntervalMs);
+                tickBeforeLoop = CurrentTick;
+                _accumulator += _simConfig.TickIntervalMs;
+            }
+
             while (_accumulator >= _simConfig.TickIntervalMs)
             {
                 _accumulator -= _simConfig.TickIntervalMs;
 
-#if DEVELOPMENT_BUILD || UNITY_EDITOR
+#if DEBUG || UNITY_EDITOR
                 if (_simConfig.TickDriftWarnMultiplier > 0)
                 {
                     long nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
@@ -1152,8 +1636,11 @@ namespace xpTURN.Klotho.Core
                 // before the first send, so max() degrades to inputTick + RecommendedExtraDelay then.
                 // (This subsumes the former pre-clamp-slot DEBUG sentinel: a collision is now impossible here,
                 // and the SD send path's DroppedDuplicate suppression is the residual runtime backstop.)
+                // A late joiner sends nothing for a slot before its join tick (the command floor): no peer runs one,
+                // and the floor would lift the empty onto the join tick ahead of the joiner's first input.
                 int autoInjectTick = Math.Max(inputTick + RecommendedExtraDelay, _lastSentCmdTick);
-                if (!pauseGraceFired && !_inputBuffer.HasCommandForTick(autoInjectTick, LocalPlayerId))
+                if (!pauseGraceFired && autoInjectTick >= _lateJoinCommandFloorTick
+                    && !_inputBuffer.HasCommandForTick(autoInjectTick, LocalPlayerId))
                 {
                     var empty = CommandPool.Get<EmptyCommand>();
                     empty.PlayerId = LocalPlayerId;
@@ -1176,13 +1663,26 @@ namespace xpTURN.Klotho.Core
                 }
             }
 
+            if (followTick)
+            {
+                bool ran = CurrentTick - tickBeforeLoop > plannedTicks;
+                if (!ran && _accumulator >= _simConfig.TickIntervalMs)
+                    _accumulator -= _simConfig.TickIntervalMs;
+                EndFollowWindowTick(ran);
+            }
+
             // Flush commands accumulated in OnPreTick onto the network within this frame.
             _networkService.FlushSendQueue();
 
             // Apply any rollback request deferred during the tick loop here.
+            // Capture must sit after the tick loop: the pose this frame advanced to is what "before the
+            // rollback" means, and capturing ahead of the loop would fold this frame's forward motion
+            // into the delta. Mirrors the SD client, which wraps ProcessVerifiedBatch the same way.
+            CapturePreRollbackTransforms(_hasPendingRollback);
             FlushPendingRollback();
+            ComputeErrorDeltas();
 
-#if DEVELOPMENT_BUILD || UNITY_EDITOR
+#if DEBUG || UNITY_EDITOR
             // Chain-stall warning (throttled 1s).
             // After CleanupOldData cap on _lastVerifiedTick, wipe is prevented when lag is high,
             // but the stall itself still indicates a network/sim issue worth surfacing.
@@ -1241,8 +1741,10 @@ namespace xpTURN.Klotho.Core
         /// Floors locally-issued cmd.Tick at the late-joiner's own joinTick so the first gameplay
         /// command (e.g. spawn) never targets a tick before the PlayerJoinCommand that seeds
         /// join-time state — regardless of catchup speed or extra-delay drift. Called on the
-        /// late-join guest path only (KlothoNetworkService.SubscribeEngine); send-side only, so no
-        /// determinism impact — other peers execute received commands at their carried tick.
+        /// late-join guest path only (KlothoNetworkService.SubscribeEngine), and for an app restarted to reconnect
+        /// before its join tick. Other peers execute received commands at their carried tick. Peer-to-peer, it is
+        /// also this peer's own join tick until the input buffer holds the join: this peer takes none of its own
+        /// commands before it, and neither requires nor predicts itself there.
         /// </summary>
         public void SetLateJoinCommandFloor(int joinTick)
         {
@@ -1250,12 +1752,33 @@ namespace xpTURN.Klotho.Core
             _logger?.KInformation($"[KlothoEngine][LateJoin] Command floor set: joinTick={joinTick} (CurrentTick={CurrentTick})");
         }
 
+        internal void SetLateJoinPrefillEnd(int tick) => _lateJoinPrefillEndTick = tick;
+
+        internal int CountSystemCommands(int tick, int playerId) => _inputBuffer.CountSystemCommands(tick, playerId);
+
+        internal bool IsReliableDuplicate(int playerId, int sequenceNumber) => _inputBuffer.IsReliableDuplicate(playerId, sequenceNumber);
+
+        // The latest tick the input buffer holds a command for.
+        internal int NewestBufferedTick => _inputBuffer.NewestTick;
+
+        // The newest tick at which the input buffer holds playerId's command, or int.MinValue.
+        internal int NewestBufferedTickOf(int playerId) => _inputBuffer.NewestTickOf(playerId);
+
+        // The tick of the last command this peer sent of its own, or int.MinValue.
+        internal int LastSentCommandTick => _lastSentCmdTick;
+
+        // An unsealed empty command at (tick, playerId), which a real input of that player replaces on arrival.
+        internal bool HoldsUnsealedEmpty(int tick, int playerId)
+            => _inputBuffer.GetCommand(tick, playerId) is EmptyCommand && !_inputBuffer.IsSealed(tick, playerId);
+
+        private int SentReliableAt(int tick) => _sentReliablePerTick.TryGetValue(tick, out int n) ? n : 0;
+
         public void EscalateExtraDelay(int step, int max)
         {
             int clampMax = _simConfig.MaxRollbackTicks / 2;
-            // ⓑ effective backstop: never let baseline+reactive exceed the rollback-budget clamp.
+            // Effective backstop: never let baseline+reactive exceed the rollback-budget clamp.
             if (RecommendedExtraDelay >= clampMax) return;
-            // ⓐ reactive-alone cap = max (ReactiveMax).
+            // Reactive-alone cap = max (ReactiveMax).
             int newReactive = Math.Min(_reactiveExtraDelay + step, max);
             if (newReactive <= _reactiveExtraDelay) return;
 
@@ -1329,6 +1852,10 @@ namespace xpTURN.Klotho.Core
         /// the engine may store it in InputBuffer (SD), serialize it through the transport (P2P), and
         /// eventually return it to CommandPool via cleanup. Violating this contract risks pool poisoning.</para>
         /// </summary>
+        /// <param name="extraDelay">Extra ticks of lead for this command. A ServerDriven server and a peer-to-peer
+        /// host drop an input further ahead than an honest client can be plus their <c>FutureInputSlackTicks</c>
+        /// (<c>ServerNetworkService</c> or <c>KlothoNetworkService</c>, 256 by default), so keep this below that
+        /// slack or raise it on the server or host.</param>
         public void InputCommand(ICommand command, int extraDelay = 0)
         {
             // Target tick reflecting input delay. extraDelay adds per-command lead margin
@@ -1353,13 +1880,13 @@ namespace xpTURN.Klotho.Core
 #endif
 
                 // Late-join spawn floor — lift targetTick to the joiner's joinTick so no local command
-                // precedes the PlayerJoinCommand that seeds join-time state. The catchup prefill
-                // (HandleCatchupComplete) covers the widened local-chain gap [currentTick, joinTick),
-                // and reals piling onto the floor tick reuse the monotonic-clamp semantics below
+                // precedes the PlayerJoinCommand that seeds join-time state. No peer requires the joiner
+                // before joinTick, so the gap [currentTick, joinTick) needs no command, and reals piling
+                // onto the floor tick reuse the monotonic-clamp semantics below
                 // ("same-tick multiple cmds are legal"). Inert (0) except on a late-join guest.
                 if (targetTick < _lateJoinCommandFloorTick)
                 {
-#if DEVELOPMENT_BUILD || UNITY_EDITOR
+#if DEBUG || UNITY_EDITOR
                     _logger?.KDebug($"[KlothoEngine][LateJoin] cmd.Tick joinTick floor: computed={targetTick}, floored={_lateJoinCommandFloorTick}");
 #endif
                     targetTick = _lateJoinCommandFloorTick;
@@ -1368,14 +1895,49 @@ namespace xpTURN.Klotho.Core
                 // Prevent non-monotonic cmd.Tick when RecommendedExtraDelay decreases on Reconnect / mid-match.
                 // Applied after fault injection to keep production-ordering invariant in fault tests.
                 // Strict-less-than: same-tick multiple cmds are legal in lockstep, so equal targetTick passes through.
-                bool clampEngaged = targetTick < _lastSentCmdTick;
-                if (clampEngaged)
+                int sentTick = Math.Max(_lastSentCmdTick, _lateJoinPrefillEndTick);
+                bool clampEngaged = targetTick < sentTick;
+                if (_sentTickAtCorrectiveReset >= 0 && _sentTickAtCorrectiveReset == _lastSentCmdTick
+                    && targetTick <= _lastSentCmdTick
+                    && (!(command is EmptyCommand) || !_inputBuffer.HasCommandForTick(_lastSentCmdTick, LocalPlayerId)))
                 {
-                    int clamped = _lastSentCmdTick;
-#if DEVELOPMENT_BUILD || UNITY_EDITOR
+                    // The first input since a corrective reset, or since a full state that cleared the inputs, moved
+                    // this peer back behind the last sent tick. That tick already holds this player's command on the
+                    // host, an empty one where nothing was pressed, and on every peer once the reset or the catchup
+                    // has run, so the input goes to the tick after it, which no peer holds yet. An empty command goes
+                    // there too while this peer does not hold its own command at that tick, as after a full state that
+                    // cleared the inputs: left on that tick, it would stand in for the host's command until the
+                    // catchup brought that one.
+                    int afterLastSent = _lastSentCmdTick + 1;
+#if DEBUG || UNITY_EDITOR
+                    _logger?.KDebug($"[KlothoEngine] cmd.Tick after a corrective reset or a cleared-input full state moved this peer back: computed={targetTick}, sent={afterLastSent}");
+#endif
+                    targetTick = afterLastSent;
+                }
+                else if (clampEngaged)
+                {
+                    int clamped = sentTick;
+#if DEBUG || UNITY_EDITOR
                     _logger?.KDebug($"[KlothoEngine] cmd.Tick monotonic clamp: computed={targetTick}, clamped={clamped}");
 #endif
                     targetTick = clamped;
+                }
+
+                // Peer-to-peer: the host keeps at most MaxReliableCommandsPerTick reliable commands per tick from
+                // a guest. The clamp above and the late-join floor pile commands from several frames on one tick,
+                // so a reliable command that finds its tick full goes to the next tick that has room. Only the command
+                // moves: this peer's slot stays at the tick before the move, which the forward gap fill and the last
+                // sent tick below use.
+                int slotTick = targetTick;
+                if (command is IReliableCommand spreadReliable && _networkService is KlothoNetworkService p2pService)
+                {
+                    int reliableCap = p2pService.MaxReliableCommandsPerTick;
+                    // A full state clears this peer's own reliable commands from its buffer while the host keeps them,
+                    // so the count of those already sent for a tick is kept apart and counts too.
+                    while (Math.Max(_inputBuffer.CountSystemCommands(targetTick, LocalPlayerId), SentReliableAt(targetTick)) >= reliableCap)
+                        targetTick++;
+                    if (!_inputBuffer.IsReliableDuplicate(LocalPlayerId, spreadReliable.SequenceNumber))
+                        _sentReliablePerTick[targetTick] = SentReliableAt(targetTick) + 1;
                 }
 
                 // Forward gap fill — when RecommendedExtraDelay increases mid-match, cmd.Tick jumps
@@ -1383,10 +1945,10 @@ namespace xpTURN.Klotho.Core
                 // later ticks and never revisit the gap, so the chain stalls at the first missing
                 // tick. Emit empty cmds across the gap to keep the chain unbroken. The per-call
                 // extraDelay margin is preserved (e.g., spawn cmd recovery lead).
-                if (_simConfig.Mode != NetworkMode.ServerDriven && _lastSentCmdTick >= 0)
+                if (_simConfig.Mode != NetworkMode.ServerDriven && sentTick >= 0)
                 {
-                    int fillEnd = targetTick - extraDelay - 1;
-                    int fillStart = _lastSentCmdTick + 1;
+                    int fillEnd = slotTick - extraDelay - 1;
+                    int fillStart = sentTick + 1;
                     if (fillStart <= fillEnd)
                     {
                         for (int t = fillStart; t <= fillEnd; t++)
@@ -1397,14 +1959,14 @@ namespace xpTURN.Klotho.Core
                             _networkService.SendCommand(fillEmpty);
                             _lastSentCmdTick = t;
                         }
-#if DEVELOPMENT_BUILD || UNITY_EDITOR
+#if DEBUG || UNITY_EDITOR
                         _logger?.KInformation($"[KlothoEngine][GapFill] Forward gap filled: [{fillStart}, {fillEnd}], count={fillEnd - fillStart + 1}");
 #endif
                     }
                 }
 
-                if (targetTick > _lastSentCmdTick)
-                    _lastSentCmdTick = targetTick;
+                if (slotTick > _lastSentCmdTick)
+                    _lastSentCmdTick = slotTick;
 
                 // LagReductionLatency: first non-clamped InputCommand after an ApplyExtraDelay decrease
                 // marks the natural resolution. Emit one-shot, then clear pending state.
@@ -1439,7 +2001,7 @@ namespace xpTURN.Klotho.Core
                 else if (storeResult == CommandStoreResult.DroppedDuplicate
                          || storeResult == CommandStoreResult.DroppedSealed)
                 {
-#if DEBUG || DEVELOPMENT_BUILD
+#if DEBUG
                     // Smoke signal: confirms a colliding send was suppressed (empty / real)
                     // so local↔server stay keep-first. Pre-fix this cmd would have been sent and the
                     // server's last-write-wins would diverge.
@@ -1451,6 +2013,14 @@ namespace xpTURN.Klotho.Core
             }
 
             // P2P broadcasts over the network.
+            // A host's retry of a reliable command it already holds is not sent: every peer that saw the original
+            // drops it, and a peer that joined late has no high-water for the host and would run it alone.
+            if (_networkService.IsHost && command is IReliableCommand hostReliable
+                && _inputBuffer.IsReliableDuplicate(LocalPlayerId, hostReliable.SequenceNumber))
+            {
+                CommandPool.Return(command);
+                return;
+            }
             _networkService.SendCommand(command);
         }
 
@@ -1586,22 +2156,68 @@ namespace xpTURN.Klotho.Core
             UnsubscribeDesyncProbe();
 
             if (_simulation != null)
+            {
                 _simulation.OnPlayerJoinedNotification -= HandlePlayerJoinedNotification;
+                if (_simulation is xpTURN.Klotho.ECS.EcsSimulation ecsForJoinDataOff)
+                    ecsForJoinDataOff.OnPlayerJoinedEntitlement -= SetReplayEntitlement;
+            }
             if (_replaySystem != null)
                 _replaySystem.OnInitialStateSnapshotSet -= HandleInitialStateSnapshotSet;
+
+            // The engine instance may be reused for a second session, and none of this describes the next
+            // world: entity indices are reassigned from zero, so a surviving delta lands on a stranger.
+            ResetErrorCorrectionState();
+
+            // Same reason, one value further: a stale tick-0 hash would be compared against the NEXT
+            // session's bootstrap broadcast and report a divergence that never happened.
+            _bootstrapStateHash = 0;
+
+            // A late joiner's join tick belongs to this session; the next one may give the id to another player.
+            _inputBuffer.ClearJoinTicks();
 
             _initialized = false;
         }
 
+        // True when tick is before playerId's join tick. This peer's own join tick is the command floor until the
+        // input buffer holds the join: a late joiner's own commands reach it before its catch-up brings the join.
+        private bool IsBeforeJoinTick(int tick, int playerId)
+        {
+            if (playerId == LocalPlayerId && _inputBuffer.JoinTickOf(playerId) == int.MinValue)
+                return tick < _lateJoinCommandFloorTick;
+            return _inputBuffer.IsBeforeJoinTick(tick, playerId);
+        }
+
+        // Peer-to-peer: a player's command for a tick before its join tick is not taken. No peer runs it, and no peer
+        // requires or predicts the player there (RosterAt).
+        private bool IsBeforeJoinTick(ICommand command)
+            => !(command is ISystemCommand) && IsBeforeJoinTick(command.Tick, command.PlayerId);
+
+        // The players required and predicted at tick: _activePlayerIds without a late joiner whose join tick is
+        // after it, and with a late joiner whose join tick is that tick — its join command adds it to _activePlayerIds
+        // only when the tick runs, and its command there arrives as late as any other. GC-free — the list is reused,
+        // so read it before the next call.
+        private List<int> RosterAt(int tick)
+        {
+            _rosterAtTickCache.Clear();
+            for (int i = 0; i < _activePlayerIds.Count; i++)
+            {
+                int playerId = _activePlayerIds[i];
+                if (!IsBeforeJoinTick(tick, playerId))
+                    _rosterAtTickCache.Add(playerId);
+            }
+            _inputBuffer.AddPlayersJoiningAt(tick, _rosterAtTickCache);
+            return _rosterAtTickCache;
+        }
+
         private bool CanAdvanceTick()
         {
-            if (_inputBuffer.HasAllCommands(CurrentTick, _activePlayerIds))
+            if (_inputBuffer.HasAllCommands(CurrentTick, RosterAt(CurrentTick)))
                 return true;
 
             if (_disconnectedPlayerIds.Count > 0)
                 OnDisconnectedInputNeeded?.Invoke(CurrentTick);
 
-            return _inputBuffer.HasAllCommands(CurrentTick, _activePlayerIds);
+            return _inputBuffer.HasAllCommands(CurrentTick, RosterAt(CurrentTick));
         }
 
         private void ExecuteTick()
@@ -1644,7 +2260,7 @@ namespace xpTURN.Klotho.Core
             }
 
             // Store collected events into the tick buffer.
-#if DEBUG || DEVELOPMENT_BUILD || UNITY_EDITOR
+#if DEBUG || UNITY_EDITOR
             WarnIfReclaimingPendingSynced(CurrentTick);
 #endif
             _eventBuffer.ClearTick(CurrentTick);
@@ -1756,9 +2372,10 @@ namespace xpTURN.Klotho.Core
             }
 
             // For players whose input has not been received, predict and insert based on recent history.
-            for (int pi = 0; pi < _activePlayerIds.Count; pi++)
+            var roster = RosterAt(CurrentTick);
+            for (int pi = 0; pi < roster.Count; pi++)
             {
-                int playerId = _activePlayerIds[pi];
+                int playerId = roster[pi];
                 if (!_inputBuffer.HasCommandForTick(CurrentTick, playerId))
                 {
                     var predicted = PredictInputOrEmpty(playerId, CurrentTick, -1);
@@ -1768,10 +2385,10 @@ namespace xpTURN.Klotho.Core
             }
 
             _eventCollector.BeginTick(CurrentTick);
-            _tickCommandsCache.Sort(s_commandComparer);
+            CommandSort.Sort(_tickCommandsCache, s_commandComparer);
             _simulation.Tick(_tickCommandsCache);
 
-#if DEBUG || DEVELOPMENT_BUILD || UNITY_EDITOR
+#if DEBUG || UNITY_EDITOR
             WarnIfReclaimingPendingSynced(CurrentTick);
 #endif
             _eventBuffer.ClearTick(CurrentTick);
@@ -1879,15 +2496,43 @@ namespace xpTURN.Klotho.Core
             }
         }
 
+        // A system command has no prediction to miss, so one stored after its tick ran never runs unless a
+        // rollback covers that tick. Below this tick it is already in the state this peer took.
+        private int _lateSystemCommandFloorTick = int.MinValue;
+
+        private int SystemCommandCountBefore(ICommand command)
+            => command is ISystemCommand ? _inputBuffer.CountSystemCommands(command.Tick, command.PlayerId) : -1;
+
+        // Rolls back to the tick of a system command this peer stored after it ran that tick. A catchup runs below
+        // the floor it raises at its end, and a network arrival past the rollback window cannot be re-run.
+        private void RollBackForLateSystemCommand(ICommand command, int countBefore, bool resyncOnDeepRollback)
+        {
+            if (countBefore < 0 || command.Tick >= CurrentTick || command.Tick < _lateSystemCommandFloorTick)
+                return;
+            if (_inputBuffer.CountSystemCommands(command.Tick, command.PlayerId) == countBefore)
+                return;
+            if (_isCatchingUp)
+                return;
+            if (!resyncOnDeepRollback && command.Tick < CurrentTick - _simConfig.MaxRollbackTicks)
+                return;
+            RequestRollbackOrResync(command.Tick, resyncOnDeepRollback);
+        }
+
         private void HandleCommandReceived(ICommand command)
         {
+            if (IsBeforeJoinTick(command))
+            {
+                CommandPool.Return(command);
+                return;
+            }
+            int systemCommandsBefore = SystemCommandCountBefore(command);
             // Checked add: the arrival is deserialize-born and unused by the network
-            // service after dispatch, so this handler is its sole owner. A sealed drop returns
-            // it to the pool at the end of ReconcileConfirmedAgainstPrediction (relocation of the
+            // service after dispatch, so this handler is its sole owner. A sealed or duplicate drop
+            // returns it to the pool at the end of ReconcileConfirmedAgainstPrediction (relocation of the
             // Return removed from the buffer's seal guard — placing it after the last field read
-            // there also closes the old pattern of reading a pool-returned instance). Duplicate
-            // drops stay GC-delegated.
+            // there also closes the old pattern of reading a pool-returned instance).
             var storeResult = _inputBuffer.AddCommandChecked(command);
+            RollBackForLateSystemCommand(command, systemCommandsBefore, resyncOnDeepRollback: false);
             ReconcileConfirmedAgainstPrediction(command, storeResult, resyncOnDeepRollback: false);
         }
 
@@ -1899,7 +2544,7 @@ namespace xpTURN.Klotho.Core
         // MaxRollbackTicks) falls back to FullStateResync instead of a partial clamp re-sim that cannot
         // correct the mispredicted gap tick; the normal arrival path passes false to keep the
         // existing clamp-and-continue behavior. storeResult is by-value — the overwrite branch's
-        // reassignment and the trailing DroppedSealed Return both read this local copy.
+        // reassignment and the trailing Dropped* Return both read this local copy.
         private void ReconcileConfirmedAgainstPrediction(ICommand command, CommandStoreResult storeResult, bool resyncOnDeepRollback)
         {
             // A reconnecting player's real input must overwrite an UNSEALED empty
@@ -1950,9 +2595,13 @@ namespace xpTURN.Klotho.Core
                 // Only request rollback when the prediction differs from the actual input.
                 if (!match)
                 {
-                    _logger?.KWarning($"[KlothoEngine] PredictionMismatch: Prediction mismatch tick={command.Tick}, player={command.PlayerId}, predicted={predicted.CommandTypeId}, actual={command.CommandTypeId}");
+                    LogPredictionMismatch(predicted, command);
                     RequestRollbackOrResync(command.Tick, resyncOnDeepRollback);
                 }
+
+                // The pending list was the prediction's last holder (the tick's command list is refilled
+                // before it is read again).
+                CommandPool.Return(predicted);
             }
 
             // If we were Paused and can now progress again, return to Running.
@@ -1967,8 +2616,65 @@ namespace xpTURN.Klotho.Core
                 TryAdvanceVerifiedChain();
             }
 
-            if (storeResult == CommandStoreResult.DroppedSealed)
+            if (storeResult == CommandStoreResult.DroppedSealed
+                || storeResult == CommandStoreResult.DroppedDuplicate)
                 CommandPool.Return(command);
+        }
+
+        /// <summary>
+        /// Says what actually differed.
+        ///
+        /// The decision above is byte equality of the serialized payloads, but the line used to print
+        /// <c>CommandTypeId</c> alone — and a type difference is the trivial case, so every interesting
+        /// mismatch printed the same number twice and named nothing. Measured on a live P2P host: 19 of
+        /// 50 mismatch lines read "predicted=113, actual=113". The message drifted when the accuracy
+        /// judgment moved from type-only to byte equality; the log stayed on the old field.
+        ///
+        /// Re-serialises instead of sharing <see cref="CommandDataEquals"/>'s buffers, which are
+        /// stackalloc'd inside it. This runs only on a mismatch, which is already paying for a rollback.
+        /// </summary>
+        private void LogPredictionMismatch(ICommand predicted, ICommand actual)
+        {
+            // Everything below exists to build one line, and the serialisation is a statement rather
+            // than an interpolation hole — so the handler's own level gate does not cover it. Ask first.
+            if (_logger == null || !_logger.IsEnabled(KLogLevel.Warning)) return;
+
+            if (predicted.CommandTypeId != actual.CommandTypeId)
+            {
+                _logger?.KWarning($"[KlothoEngine] PredictionMismatch: tick={actual.Tick}, player={actual.PlayerId}, reason=type, predicted={predicted.CommandTypeId}, actual={actual.CommandTypeId}");
+                return;
+            }
+
+            int sizeP = predicted.GetSerializedSize();
+            int sizeA = actual.GetSerializedSize();
+            if (sizeP != sizeA)
+            {
+                _logger?.KWarning($"[KlothoEngine] PredictionMismatch: tick={actual.Tick}, player={actual.PlayerId}, reason=size, type={actual.CommandTypeId}, bytes={sizeP} vs {sizeA}");
+                return;
+            }
+
+            Span<byte> bufP = stackalloc byte[sizeP];
+            Span<byte> bufA = stackalloc byte[sizeA];
+            var writerP = new SpanWriter(bufP);
+            var writerA = new SpanWriter(bufA);
+            predicted.Serialize(ref writerP);
+            actual.Serialize(ref writerA);
+
+            int len = writerP.Position < writerA.Position ? writerP.Position : writerA.Position;
+            int firstDiff = -1;
+            for (int i = 0; i < len; i++)
+            {
+                if (bufP[i] != bufA[i]) { firstDiff = i; break; }
+            }
+
+            if (firstDiff < 0)
+            {
+                // Same prefix, different written length — the sizes agreed but the writers did not.
+                _logger?.KWarning($"[KlothoEngine] PredictionMismatch: tick={actual.Tick}, player={actual.PlayerId}, reason=written, type={actual.CommandTypeId}, written={writerP.Position} vs {writerA.Position}");
+                return;
+            }
+
+            _logger?.KWarning($"[KlothoEngine] PredictionMismatch: tick={actual.Tick}, player={actual.PlayerId}, reason=payload, type={actual.CommandTypeId}, bytes={sizeP}, firstDiff@{firstDiff}: predicted=0x{bufP[firstDiff]:X2} actual=0x{bufA[firstDiff]:X2}");
         }
 
         private bool CommandDataEquals(ICommand a, ICommand b)
@@ -2023,6 +2729,23 @@ namespace xpTURN.Klotho.Core
             // OnGameStart subscribers (custom snapshot path, other handlers) still fire here.
             OnGameStart?.Invoke();
 
+            // Local tick-0 hash for the bootstrap-FullState check in HandleFullStateReceived. Taken here,
+            // unconditionally, right after Start() has run OnInitializeWorld + SaveSnapshot(0).
+            //
+            // It used to be piggy-backed on the replay-recording branch below, which left it 0 — and the
+            // check skipped — for every game that does not record, i.e. the default. The one failure this
+            // check can attribute (the peers disagreed BEFORE tick 0) was therefore invisible exactly
+            // where it is hardest to diagnose otherwise. Worse, the engine instance may be reused for a
+            // second session (Stop clears _initialized), so a hash from a recorded match survived into a
+            // non-recorded one and reported a divergence that never happened.
+            //
+            // GetStateHash rather than SerializeFullStateWithHash: the two are kept equal on purpose —
+            // snapshot participants are folded one at a time to match (EcsSimulation.GetStateHash) — and
+            // this needs the hash, not the bytes. That equality is load-bearing here: if the two ever
+            // diverge in how they fold, this check starts reporting false divergences instead of real
+            // ones. Reset in Stop().
+            _bootstrapStateHash = _simulation.GetStateHash();
+
             // Replay InitialStateSnapshot auto-inject — non-replay + recording + (P2P / SD-Server) only.
             // SD-Client receives the snapshot via server FullState broadcast (ServerDrivenClient.cs HandleInitialFullStateReceived).
             if (!_isReplayMode
@@ -2030,9 +2753,14 @@ namespace xpTURN.Klotho.Core
                 && !(_simConfig.Mode == NetworkMode.ServerDriven && !_serverDrivenNetwork.IsServer))
             {
                 var (data, hash) = _simulation.SerializeFullStateWithHash();
-                _replaySystem.SetInitialStateSnapshot(data, hash);
+                _replaySystem.SetInitialStateSnapshot(data, hash, CurrentTick);
+                // Anchors ride with the snapshot, not with StartRecording: the navigation term moves with
+                // runtime rebakes, so the two must be taken at the same instant to describe one world.
+                var anchors = GetFingerprintBreakdown();
+                _replaySystem.SetReproductionAnchors(anchors.Layout, anchors.StaticCollider, anchors.Nav, anchors.Game);
                 _logger?.KInformation(
-                    $"[KlothoEngine][Replay] InitialStateSnapshot injected: size={data.Length}, hash=0x{hash:X16}");
+                    $"[KlothoEngine][Replay] InitialStateSnapshot injected: size={data.Length}, hash=0x{hash:X16}, tick={CurrentTick}, " +
+                    $"anchors layout=0x{anchors.Layout:X16} colliders=0x{anchors.StaticCollider:X16} nav=0x{anchors.Nav:X16} game=0x{anchors.Game:X16}");
             }
 
             // SD Server or P2P Host broadcasts the authoritative tick-0 state to all remote peers as a bootstrap.
@@ -2052,10 +2780,13 @@ namespace xpTURN.Klotho.Core
                     _cachedFullStateHash = hash;
                     _cachedFullStateTick = 0;
                 }
+                // Stamped InitialState, not the default Unicast. The receiver needs to tell "the bootstrap
+                // copy of a state I already built myself" from "a FullState I asked for" — without the kind
+                // it can only see an unexpected arrival and count it as an anomaly.
                 if (isSdServer)
-                    _serverDrivenNetwork.BroadcastFullState(0, _cachedFullState, _cachedFullStateHash);
+                    _serverDrivenNetwork.BroadcastFullState(0, _cachedFullState, _cachedFullStateHash, FullStateKind.InitialState);
                 else
-                    _networkService.BroadcastFullState(0, _cachedFullState, _cachedFullStateHash);
+                    _networkService.BroadcastFullState(0, _cachedFullState, _cachedFullStateHash, FullStateKind.InitialState);
                 _logger?.KInformation($"[KlothoEngine][Bootstrap] Initial FullState broadcast: mode={(isSdServer ? "SD" : "P2P")}, size={_cachedFullState.Length}, hash=0x{_cachedFullStateHash:X16}");
 
                 // Diagnostic — per-component hash breakdown for desync root-cause analysis.
@@ -2065,7 +2796,7 @@ namespace xpTURN.Klotho.Core
             }
         }
 
-#if DEBUG || DEVELOPMENT_BUILD || UNITY_EDITOR
+#if DEBUG || UNITY_EDITOR
         // Dev guard: slot reuse at execution destroys the previous occupant's
         // events. If that occupant is still beyond chain advance (lag > ring capacity), its
         // pending Synced events are permanently lost — surface it instead of failing silently
@@ -2098,7 +2829,7 @@ namespace xpTURN.Klotho.Core
             int cleanupTick = System.Math.Min(rawCleanupTick, _lastVerifiedTick);
             if (cleanupTick > 0)
             {
-#if DEVELOPMENT_BUILD || UNITY_EDITOR
+#if DEBUG || UNITY_EDITOR
                 // Diagnostic — log InputBuffer entries about to be wiped while still beyond
                 // chain advance reach (t > _lastVerifiedTick). Surfaces host self-wipe during
                 // P2P quorum stall — wiped player commands are unrecoverable.
@@ -2115,6 +2846,15 @@ namespace xpTURN.Klotho.Core
                 // MaxRollbackTicks+10..20 always wraps), corrupting rollback event diffs and
                 // destroying pending Synced events. Pending-Synced loss on slot reuse is now
                 // surfaced by WarnIfReclaimingPendingSynced at the reuse point.
+
+                _sentReliableTicksToRemove.Clear();
+                foreach (var key in _sentReliablePerTick.Keys)
+                {
+                    if (key < cleanupTick)
+                        _sentReliableTicksToRemove.Add(key);
+                }
+                for (int i = 0; i < _sentReliableTicksToRemove.Count; i++)
+                    _sentReliablePerTick.Remove(_sentReliableTicksToRemove[i]);
 
                 // Collect keys to remove in a cached list to avoid GC, then remove them all at once.
                 _hashKeysToRemoveCache.Clear();

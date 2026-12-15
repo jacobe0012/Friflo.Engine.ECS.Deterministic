@@ -60,7 +60,8 @@ namespace xpTURN.Klotho.Network
             return this;
         }
 
-        /// <summary>Creates a fresh SimulationConfig per room via the supplied factory.</summary>
+        /// <summary>Creates a fresh SimulationConfig per room via the supplied factory.
+        /// <para><inheritdoc cref="WithSimulationConfig(Func{MatchConfigContext, SimulationConfig})" path="/summary/para[1]"/></para></summary>
         public RoomManagerConfigBuilder WithSimulationConfig(Func<SimulationConfig> perRoom)
         {
             _config.SimulationConfigFactory = perRoom ?? throw new ArgumentNullException(nameof(perRoom));
@@ -68,7 +69,13 @@ namespace xpTURN.Klotho.Network
         }
 
         /// <summary>Creates a fresh SimulationConfig per room from the resolved match context
-        /// (stage-specific). Takes precedence over the plain factory when set.</summary>
+        /// (stage-specific). Takes precedence over the plain factory when set.
+        ///
+        /// <para>Every field may differ per room, including the three that shape the component layout —
+        /// <c>MaxEntities</c>, <c>ComponentMaxCountOverrides</c> and the reservation-prune set. Each room's
+        /// simulation computes its own <see cref="ECS.FrameLayout"/> from them, and the room's players and
+        /// spectators receive the same values (<c>SimulationConfigMessage</c>, <c>SpectatorAcceptMessage</c>),
+        /// so they build the same layout.</para></summary>
         public RoomManagerConfigBuilder WithSimulationConfig(Func<MatchConfigContext, SimulationConfig> perMatch)
         {
             _config.SimulationConfigFactoryForMatch = perMatch ?? throw new ArgumentNullException(nameof(perMatch));

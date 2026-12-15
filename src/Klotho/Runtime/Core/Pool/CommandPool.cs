@@ -19,7 +19,7 @@ namespace xpTURN.Klotho.Core
         private static readonly Dictionary<int, Stack<ICommand>> _pools = new Dictionary<int, Stack<ICommand>>();
         private const int MAX_POOL_SIZE = 64;
 
-#if DEBUG || DEVELOPMENT_BUILD || UNITY_EDITOR
+#if DEBUG || UNITY_EDITOR
         // Ownership-violation diagnostic. Tracks instances handed out by Get<T>; Return
         // uses it to detect non-pool-origin or double-Return inputs before they enter the pool stacks
         // (would otherwise poison the pool). Shared (not ThreadStatic) and guarded by _gate in
@@ -38,6 +38,11 @@ namespace xpTURN.Klotho.Core
         /// the engine via a public entry point (<c>ICommandSender.Send</c>, <c>KlothoEngine.InputCommand</c>)
         /// or an interface surface (<c>ILockstepNetworkService.SendCommand</c>, <c>IInputBuffer.AddCommand</c>) —
         /// ownership then transfers to the engine and the caller MUST NOT retain or reuse the instance.
+        /// <para><b>Only <c>PlayerId</c> and <c>Tick</c> are reset.</b> A recycled instance still holds
+        /// the previous caller's values in every field the command type declares, so the caller must
+        /// assign ALL of them — not just the ones that differ from a default. This is the trap when
+        /// converting a <c>new T { … }</c> initializer to a rent: the initializer left the rest at
+        /// zero, and this does not.</para>
         /// </summary>
         public static T Get<T>() where T : CommandBase, new()
         {
@@ -55,7 +60,7 @@ namespace xpTURN.Klotho.Core
                 {
                     cmd = new T();
                 }
-#if DEBUG || DEVELOPMENT_BUILD || UNITY_EDITOR
+#if DEBUG || UNITY_EDITOR
                 _outstanding.Add(cmd);
 #endif
             }
@@ -65,12 +70,12 @@ namespace xpTURN.Klotho.Core
         public static void Return(ICommand cmd)
         {
             if (cmd == null) return;
-#if DEBUG || DEVELOPMENT_BUILD || UNITY_EDITOR
+#if DEBUG || UNITY_EDITOR
             bool ownershipViolation;
 #endif
             lock (_gate)
             {
-#if DEBUG || DEVELOPMENT_BUILD || UNITY_EDITOR
+#if DEBUG || UNITY_EDITOR
                 // Either the instance was never rented from the pool (game-side `new`) or this is a
                 // double-Return. Skip the pool insert so the offending instance cannot poison the
                 // stack. The diagnostic log is emitted after the lock.
@@ -89,7 +94,7 @@ namespace xpTURN.Klotho.Core
                     // no dangling tracking entry remains.
                 }
             }
-#if DEBUG || DEVELOPMENT_BUILD || UNITY_EDITOR
+#if DEBUG || UNITY_EDITOR
             if (ownershipViolation)
             {
                 // Emit outside the lock — logger I/O must not extend the critical section or risk a
@@ -110,7 +115,7 @@ namespace xpTURN.Klotho.Core
                 foreach (var stack in _pools.Values)
                     stack.Clear();
                 _pools.Clear();
-#if DEBUG || DEVELOPMENT_BUILD || UNITY_EDITOR
+#if DEBUG || UNITY_EDITOR
                 _outstanding.Clear();
 #endif
             }
@@ -135,7 +140,7 @@ namespace xpTURN.Klotho.Core
                 return _pools.Count;
         }
 
-#if DEBUG || DEVELOPMENT_BUILD || UNITY_EDITOR
+#if DEBUG || UNITY_EDITOR
         // Diagnostic — count of currently outstanding (rented but not returned) instances.
         public static int GetOutstandingCount()
         {

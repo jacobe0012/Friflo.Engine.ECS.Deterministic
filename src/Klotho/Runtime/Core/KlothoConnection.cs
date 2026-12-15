@@ -37,7 +37,7 @@ namespace xpTURN.Klotho.Core
         // Late Join path buffering
         private SimulationConfigMessage _pendingSimConfig;
         private LateJoinAcceptMessage _pendingLateJoin;
-        private (int tick, byte[] data, long hash)? _pendingFullState;
+        private (int tick, byte[] data, long hash, int newestHeldTick)? _pendingFullState;
 
         // cold-start Reconnect path buffering
         private PersistedReconnectCredentials _reconnectCreds;        // null = Normal/LateJoin mode
@@ -229,6 +229,7 @@ namespace xpTURN.Klotho.Core
                 var req = new ReconnectRequestMessage
                 {
                     SessionMagic = _reconnectCreds.SessionMagic,
+                    ReconnectToken = _reconnectCreds.ReconnectToken,
                     PlayerId = _reconnectCreds.LocalPlayerId,
                     DeviceId = _reconnectCreds.DeviceId ?? string.Empty,
                 };
@@ -358,6 +359,7 @@ namespace xpTURN.Klotho.Core
                 Transport = _transport,
                 LocalPlayerId = msg.PlayerId,
                 SessionMagic = msg.Magic,
+                ReconnectToken = msg.ReconnectToken,
                 SharedEpoch = msg.SharedEpoch,
                 ClockOffset = msg.ClockOffset,
                 RecommendedExtraDelay = msg.RecommendedExtraDelay,
@@ -438,7 +440,7 @@ namespace xpTURN.Klotho.Core
         {
             // FullStateResponseMessage.StateData is allocated as a fresh copy by the generator via ToArray(),
             // so MessageSerializer._messageCache singleton reuse has no impact (primitives + byte[] reference copy).
-            _pendingFullState = (msg.Tick, msg.StateData, msg.StateHash);
+            _pendingFullState = (msg.Tick, msg.StateData, msg.StateHash, msg.NewestHeldTick);
             TryComplete();
         }
 
@@ -449,6 +451,7 @@ namespace xpTURN.Klotho.Core
                 Transport = _transport,
                 LocalPlayerId = _pendingLateJoin.PlayerId,
                 SessionMagic = _pendingLateJoin.Magic,
+                ReconnectToken = _pendingLateJoin.ReconnectToken,
                 SharedEpoch = _pendingLateJoin.SharedEpoch,
                 ClockOffset = _pendingLateJoin.ClockOffset,
                 SimulationConfig = _pendingSimConfig.ToSimulationConfig(),
@@ -468,6 +471,7 @@ namespace xpTURN.Klotho.Core
                 Transport = _transport,
                 LocalPlayerId = _pendingReconnect.PlayerId,
                 SessionMagic = _reconnectCreds.SessionMagic,
+                ReconnectToken = _reconnectCreds.ReconnectToken,
                 SharedEpoch = _pendingReconnect.SharedEpoch,
                 ClockOffset = _pendingReconnect.ClockOffset,
                 SimulationConfig = _pendingSimConfig.ToSimulationConfig(),
@@ -475,6 +479,7 @@ namespace xpTURN.Klotho.Core
                 ReconnectPayload = new ReconnectPayload
                 {
                     AcceptMessage = _pendingReconnect,
+                    JoinTick = _pendingReconnect.JoinTick,
                     // FullState is filled in from _pendingFullState at the TryComplete stage
                 },
             };
@@ -499,6 +504,7 @@ namespace xpTURN.Klotho.Core
                 _result.ReconnectPayload.FullStateTick = _pendingFullState.Value.tick;
                 _result.ReconnectPayload.FullStateData = _pendingFullState.Value.data;
                 _result.ReconnectPayload.FullStateHash = _pendingFullState.Value.hash;
+                _result.ReconnectPayload.FullStateNewestHeldTick = _pendingFullState.Value.newestHeldTick;
             }
 
             // Keep receiving before detaching the handshake. PollEvents may deliver the next
@@ -520,7 +526,15 @@ namespace xpTURN.Klotho.Core
                     break;
             }
 
+            // The received config is the one that governs: KlothoSession.Create takes
+            // Connection.SimulationConfig whenever there is a Connection, so a joining peer's own
+            // authored SimulationConfig contributes nothing to the simulation — its Mode selected the
+            // role and that is all. Tuning TickIntervalMs or InterpolationDelayTicks in a local asset
+            // and then joining has no effect and, before this line, no indication either.
             var sc = _result.SimulationConfig;
+            _logger?.KInformation(
+                $"[KlothoConnection] The SimulationConfig below GOVERNS this session (received from the host/server). " +
+                $"A locally authored SimulationConfig is not used on the join path — only its Mode, which selected the role.");
             _logger?.KInformation(
                 $"[KlothoConnection] SimulationConfig: " +
                 $"TickIntervalMs={sc.TickIntervalMs}, " +
